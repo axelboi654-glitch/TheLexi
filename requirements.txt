@@ -1,0 +1,9 @@
+discord.py
+aiohttp
+python-dotenv
+Pillow
+PyNaCl
+davey>=0.1.7,<0.2
+yt-dlp[default]
+imageio-ffmpeg
+deno

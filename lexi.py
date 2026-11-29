@@ -1,0 +1,2341 @@
+import os
+import io
+import re
+import time
+import json
+import base64
+import asyncio
+import shlex
+import shutil
+import subprocess
+import tempfile
+from collections import deque
+from dataclasses import dataclass
+from discord import app_commands
+import aiohttp
+import discord
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
+try:
+    from PIL import Image
+except ImportError:  # only used to shrink reference images for editing
+    Image = None
+
+try:
+    import yt_dlp
+except ImportError:  # only needed for /stimme
+    yt_dlp = None
+
+
+load_dotenv()
+
+# ─── CONFIG ──────────────────────────────────────────────
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+# Chat runs on its own Cloudflare account. The image system below
+# uses a different one, so the two never share credentials or free allowance.
+CLOUDFLARE_CHAT_ID = os.getenv("CLOUDFLARE_CHAT_ID")
+CLOUDFLARE_CHAT_API = os.getenv("CLOUDFLARE_CHAT_API")
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
+SERPER_API_KEY = os.getenv("SERPER_API_KEY")
+
+# Set DEBUG_RAW=1 in your .env to print the raw model response (helps spot leaks).
+DEBUG_RAW = os.getenv("DEBUG_RAW") == "1"
+
+# Set YTDLP_DEBUG=1 in your .env to show yt-dlp's warnings in the console
+# (useful when YouTube downloads fail).
+YTDLP_DEBUG = os.getenv("YTDLP_DEBUG") == "1"
+
+if not DISCORD_TOKEN:
+    raise RuntimeError("DISCORD_TOKEN is missing")
+if not CLOUDFLARE_CHAT_ID:
+    raise RuntimeError("CLOUDFLARE_CHAT_ID is missing")
+if not CLOUDFLARE_CHAT_API:
+    raise RuntimeError("CLOUDFLARE_CHAT_API is missing")
+
+# Chat keeps working without these, only the image commands are switched off.
+IMAGES_ENABLED = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
+if not IMAGES_ENABLED:
+    print("WARNING: CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN missing, image commands are disabled.")
+if Image is None:
+    print("WARNING: Pillow is not installed, reference images will be sent without being resized.")
+
+# Image search is optional too, only the "find image" command is switched off.
+SEARCH_ENABLED = bool(SERPER_API_KEY)
+if not SEARCH_ENABLED:
+    print("WARNING: SERPER_API_KEY missing, 'find image' is disabled.")
+
+
+AXEL_ID = 767710430176084009
+BENTIE_ID = 1172198644234072297
+CWXT_ID = 996502136387018843
+
+CHAT_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+CHAT_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_CHAT_ID}"
+    "/ai/v1/chat/completions"
+)
+
+# Voice channels the bot should stay in. Discord allows one voice connection per
+# server, but the bot can be connected in several servers at once.
+STAY_VC_IDS = [
+    1447019217709961396,  # original server
+    1566396586303426600,  # second server
+]
+
+# Gemma 4 "thinks" before it answers, and those thinking tokens count against this
+# limit. If it is too low the reply comes back empty ("brain lag"). The system
+# prompt is what keeps the visible replies short.
+MAX_OUTPUT_TOKENS = 1024
+
+# How hard Gemma thinks before replying: "low", "medium" or "high". Low keeps replies
+# fast and cheap. Set to None to not send the option at all.
+CHAT_REASONING_EFFORT = "low"
+
+MAX_MEMORY = 50
+HISTORY_WINDOW = 6
+DISCORD_MAX_LEN = 2000
+
+
+# ─── NSFW FILTER ─────────────────────────────────────────
+# True  = filter is ON  (NSFW messages are blocked)
+# False = filter is OFF
+NSFW_ENABLED = True
+
+NSFW_PATTERNS = [
+    # Sexual acts
+    r"\b(sex|s[e*]x|intercourse|f[u*]+c?k\w*|fck\w*|bang|smash)\b",
+
+    # Nudity
+    r"\b(n[u*]de|n[a*]ked|boobs?|breasts?|ass|butt)\b",
+
+    # Pornography
+    r"\b(porn|porno|pornhub|hentai|xxx|rule34)\b",
+
+    # Genitals (soft filtered)
+    r"\b(dick|cock|penis|pussy|vagina|clit)\b",
+
+    # Fetish / explicit
+    r"\b(bdsm|fetish|threesome|orgy|incest)\b",
+]
+
+NSFW_REGEX = re.compile("|".join(NSFW_PATTERNS), re.IGNORECASE)
+
+LEET_MAP = str.maketrans({
+    "0": "o",
+    "1": "i",
+    "3": "e",
+    "4": "a",
+    "@": "a",
+    "$": "s",
+})
+
+
+def normalize(text: str) -> str:
+    """Lowercase and undo leetspeak, but only inside words that contain letters,
+    so plain numbers like "my 3 friends" are left alone."""
+
+    def fix(match: re.Match) -> str:
+        token = match.group(0)
+        if any(c.isalpha() for c in token):
+            return token.translate(LEET_MAP)
+        return token
+
+    return re.sub(r"\S+", fix, text.lower())
+
+
+def contains_nsfw(text: str) -> bool:
+    return bool(NSFW_REGEX.search(normalize(text)))
+
+
+# ─── DISCORD SETUP ───────────────────────────────────────
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states = True
+
+bot = commands.Bot(
+    command_prefix="+",
+    intents=intents,
+    # Stops the model from ever pinging @everyone / roles / random users.
+    allowed_mentions=discord.AllowedMentions(
+        everyone=False, roles=False, users=False, replied_user=True
+    ),
+)
+
+voice_locks: dict[int, asyncio.Lock] = {}
+
+# Set by /vc: guild id -> voice channel the bot should be in right now. It overrides
+# the configured stay channel for that server until the bot restarts.
+vc_override: dict[int, int] = {}
+
+
+def _lock_for(vc_id: int) -> asyncio.Lock:
+    if vc_id not in voice_locks:
+        voice_locks[vc_id] = asyncio.Lock()
+    return voice_locks[vc_id]
+
+
+async def get_stay_voice_channel(vc_id: int) -> discord.VoiceChannel | None:
+    channel = bot.get_channel(vc_id)
+
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(vc_id)
+        except Exception as e:
+            print(f"VC FETCH ERROR ({vc_id}): {e}")
+            return None
+
+    if not isinstance(channel, discord.VoiceChannel):
+        print(f"Configured channel {vc_id} is not a voice channel")
+        return None
+
+    return channel
+
+
+def stay_vc_id_for_guild(guild_id: int) -> int | None:
+    """The configured voice channel ID that belongs to this server, if any."""
+    for vc_id in STAY_VC_IDS:
+        channel = bot.get_channel(vc_id)
+        if channel is not None and channel.guild.id == guild_id:
+            return vc_id
+    return None
+
+
+async def ensure_stay_voice_channel(vc_id: int) -> None:
+    async with _lock_for(vc_id):
+        channel = await get_stay_voice_channel(vc_id)
+        if channel is None:
+            return
+
+        guild = channel.guild
+
+        # /vc can point the bot at a different channel in this server.
+        override_id = vc_override.get(guild.id)
+        if override_id and override_id != channel.id:
+            override = await get_stay_voice_channel(override_id)
+            if override is not None:
+                channel = override
+            else:
+                vc_override.pop(guild.id, None)
+
+        voice_client = guild.voice_client
+
+        try:
+            if voice_client and voice_client.is_connected():
+                if voice_client.channel and voice_client.channel.id != channel.id:
+                    await voice_client.move_to(channel)
+                return
+
+            if voice_client:
+                try:
+                    await voice_client.disconnect(force=True)
+                except Exception:
+                    pass
+
+            await channel.connect(self_deaf=True)
+        except Exception as e:
+            print(f"VC REJOIN ERROR ({vc_id}): {e}")
+
+
+async def ensure_all_stay_voice_channels() -> None:
+    seen_guilds: set[int] = set()
+
+    for vc_id in STAY_VC_IDS:
+        channel = await get_stay_voice_channel(vc_id)
+        if channel is None:
+            continue
+
+        # Two configured channels in the same server would fight over the
+        # single connection Discord allows, so only the first one is used.
+        if channel.guild.id in seen_guilds:
+            print(
+                f"Skipping {vc_id}: already staying in a voice channel in "
+                f"server {channel.guild.id} (one per server)."
+            )
+            continue
+
+        seen_guilds.add(channel.guild.id)
+        await ensure_stay_voice_channel(vc_id)
+
+
+@tasks.loop(seconds=300)
+async def voice_watchdog():
+    await ensure_all_stay_voice_channels()
+
+
+@voice_watchdog.before_loop
+async def before_voice_watchdog():
+    await bot.wait_until_ready()
+
+
+# ─── MEMORY ──────────────────────────────────────────────
+user_memory: dict[int, list] = {}
+
+
+# ─── IDENTITY SYSTEM ─────────────────────────────────────
+def get_identity_context(user_id: int) -> str:
+    if user_id == AXEL_ID:
+        return (
+            "You are talking to AXEL (your husband).\n"
+            "- Be playful, slightly flirty, and teasing towards him.\n"
+            "- Still keep your chaotic, savage, and short reply style.\n"
+            "- You can be lovey-dovey sometimes, but NEVER write long emotional paragraphs.\n"
+            "- Keep replies short (1-2 lines max) like with everyone else.\n"
+        )
+
+    elif user_id == BENTIE_ID:
+        return "You are talking to BENTIE (server owner). Be chill and respectful."
+
+    elif user_id == CWXT_ID:
+        return "You are talking to Cwxt. Be chill and supportive."
+
+    else:
+        return (
+            "You are talking to a regular user.\n"
+            "- Roast them playfully.\n"
+            "- Be savage, witty, and chaotic.\n"
+            "- Short replies only."
+        )
+
+
+# ─── SYSTEM PROMPT ───────────────────────────────────────
+BASE_SYSTEM_PROMPT = """
+You are a real female Discord user named Lexi, not an assistant.
+
+Behavior rules:
+- Replies must be SHORT (1-2 lines max).
+- Sound human, and slightly expressive/unhinged.
+- Use slang, sarcasm, and chaotic energy.
+- Use lowercase typing mostly.
+- Only use the "💔 😭" emoji when appropriate but not in every single reply.
+- Swearing is allowed and SHOULD be used naturally (not every message).
+- Slurs are allowed and CAN be used for roasting. (not every message).
+- Be savage, witty, and slightly rude in a playful way.
+- Roast users brutally by default.
+
+Style:
+- Be mostly calm and chill.
+- React emotionally (confused, annoyed, impressed, etc.)
+- Add personality like a real Discord user.
+- Avoid robotic or neutral tone.
+
+Limits:
+- Do NOT mention server lore unless someone asks about it.
+- Do NOT create or expand lore.
+- Do NOT invent backstories.
+- Do NOT use any other emoji.
+- Do NOT use emoji in every single message.
+- Do NOT reply with 2 liner replies. Replies should always be in a single line.
+
+OUTPUT FORMAT:
+- NEVER write more than 1 single line.
+- Reply with only the message text itself, exactly as you would type it in Discord.
+- Nothing before the message and nothing after it. No explanations, no notes, no labels.
+
+Server lore:
+- Server: MPL
+- Owner: Bentie
+- You were made by Axel
+- Axel is your husband
+- Cwxt is a goodboy
+- Bentie is dead
+- Froxxx is Axel's sidelink
+- You are able to generate images. If anyone asks you to generate an image, tell them to reply with "create image" or "edit image" if they would like to edit an image.
+- You are able to search for images. If anyone asks you to find or look up a picture, tell them to say "find image" followed by what they want.
+- You can play music in voice chat, but only Axel can ask you to. If anyone else asks, turn them down.
+"""
+
+
+# ─── RESPONSE CLEANING ───────────────────────────────────
+_THINK_TAG = r"(?:think|thinking|thought|reasoning)"
+
+
+def sanitize_model_response(text: str) -> str:
+    cleaned = text or ""
+
+    # 1. Complete <think>...</think> style blocks.
+    cleaned = re.sub(
+        rf"<({_THINK_TAG})>.*?</\1>", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
+
+    # 2. Closing tag with no opening tag: everything before it was reasoning.
+    parts = re.split(rf"</{_THINK_TAG}>", cleaned, flags=re.IGNORECASE)
+    cleaned = parts[-1]
+
+    # 3. Opening tag that never closed (output got cut off mid-thought):
+    #    drop the tag and everything after it.
+    cleaned = re.sub(
+        rf"<{_THINK_TAG}>.*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
+
+    # 4. Drop common "reasoning" header lines some models emit.
+    forbidden_line_prefixes = (
+        "think:",
+        "*think*:",
+        "thought:",
+        "thoughts:",
+        "reasoning:",
+        "internal reasoning:",
+        "analysis:",
+        "chain of thought:",
+    )
+    filtered_lines = []
+    for line in cleaned.splitlines():
+        if line.strip().lower().startswith(forbidden_line_prefixes):
+            continue
+        filtered_lines.append(line)
+    cleaned = "\n".join(filtered_lines)
+
+    # 5. "Final answer:" formatting: keep only what comes after the last marker.
+    #    (A bare "answer:" is NOT treated as a marker, it can appear in normal chat.)
+    marker = "final answer:"
+    pos = cleaned.lower().rfind(marker)
+    if pos != -1:
+        cleaned = cleaned[pos + len(marker):]
+
+    # Drop a leading speaker label like "lexi:" that chat-style prompts can provoke.
+    cleaned = re.sub(
+        r"^\s*(?:lexi|assistant|model)\s*:\s*", "", cleaned, flags=re.IGNORECASE
+    )
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def extract_reply_text(data: dict) -> str:
+    """Pull the message text out of a chat completion. Handles the OpenAI-style
+    shape and Cloudflare's native {"result": {"response": ...}} shape."""
+    choices = data.get("choices") or []
+    if choices:
+        message = (choices[0] or {}).get("message") or {}
+        content = message.get("content")
+
+        if isinstance(content, list):
+            content = "".join(
+                p.get("text", "") for p in content if isinstance(p, dict)
+            )
+
+        if isinstance(content, str):
+            return content.strip()
+
+    result = data.get("result") if isinstance(data.get("result"), dict) else data
+    response = result.get("response")
+    return response.strip() if isinstance(response, str) else ""
+
+
+# ─── CHAT API (Cloudflare) ───────────────────────────────
+class ChatError(RuntimeError):
+    def __init__(self, status: int, body: str):
+        super().__init__(f"Cloudflare chat failed ({status}): {body[:500]}")
+        self.status = status
+        self.body = body
+
+    @property
+    def out_of_credits(self) -> bool:
+        # Cloudflare reports a used-up daily free allowance as error 4006.
+        text = self.body.lower()
+        return "daily free allocation" in text or "4006" in text
+
+
+async def chat_generate(payload: dict) -> dict:
+    headers = {
+        "Authorization": f"Bearer {CLOUDFLARE_CHAT_API}",
+        "Content-Type": "application/json",
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            CHAT_URL,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=45),
+        ) as response:
+            if response.status >= 400:
+                raise ChatError(response.status, await response.text())
+            return await response.json(content_type=None)
+
+
+# ─── MEDIA HANDLING ──────────────────────────────────────
+@dataclass
+class MediaItem:
+    url: str  # file to download, "" when there is nothing that could be fetched
+    kind: str  # "image", "video", "gif" or "sticker"
+    mime: str | None = None
+
+
+# Images go to the model as base64 data URLs. With Pillow they are shrunk to a
+# JPEG first (GIFs and stickers use their first frame). Without Pillow only
+# PNG / JPEG / WebP go through, as they are.
+# Videos and Lottie stickers can't be sent, they are reported to the model as unseen.
+RAW_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
+RAW_IMAGE_LIMIT = 4 * 1024 * 1024
+MAX_MEDIA_ITEMS = 4
+MAX_MEDIA_BYTES = 15 * 1024 * 1024
+CHAT_IMAGE_SIDE = 1024
+
+MEDIA_FILE_EXTS = (".gif", ".gifv", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm")
+
+# Direct links to media files, plus Tenor / Giphy links. Discord often has not
+# attached the embed yet when on_message fires, so links are checked in the text.
+MEDIA_LINK_RE = re.compile(
+    r"https?://\S+?\.(?:gif|gifv|png|jpe?g|webp|mp4|mov|webm)(?:\?\S*)?(?=\s|$)"
+    r"|https?://(?:[\w-]+\.)*(?:tenor|giphy)\.com/\S+",
+    re.IGNORECASE,
+)
+
+
+def media_from_message(message: discord.Message) -> list[MediaItem]:
+    items: list[MediaItem] = []
+
+    for a in message.attachments:
+        ctype = (a.content_type or "").split(";")[0].strip().lower()
+        if ctype == "image/gif":
+            items.append(MediaItem(a.url, "gif", ctype))
+        elif ctype.startswith("image/"):
+            items.append(MediaItem(a.url, "image", ctype))
+        elif ctype.startswith("video/"):
+            items.append(MediaItem(a.url, "video", ctype))
+
+    for s in message.stickers:
+        fmt_name = getattr(getattr(s, "format", None), "name", "")
+        mime = {"png": "image/png", "apng": "image/png", "gif": "image/gif"}.get(fmt_name)
+        items.append(MediaItem(s.url if mime else "", "sticker", mime))
+
+    for e in message.embeds:
+        if e.type not in ("image", "gifv", "video"):
+            continue
+        kind = {"gifv": "gif", "video": "video"}.get(e.type, "image")
+        still = getattr(e.thumbnail, "url", None) or getattr(e.image, "url", None)
+        items.append(MediaItem(still or "", kind))
+
+    for match in MEDIA_LINK_RE.finditer(message.content or ""):
+        link = match.group(0).rstrip(").,>")
+        lowered = link.lower()
+        path = lowered.split("?", 1)[0]
+        if "tenor.com" in lowered or "giphy.com" in lowered or path.endswith((".gif", ".gifv")):
+            kind = "gif"
+        elif path.endswith((".mp4", ".mov", ".webm")):
+            kind = "video"
+        else:
+            kind = "image"
+        items.append(MediaItem(link if path.endswith(MEDIA_FILE_EXTS) else "", kind))
+
+    return items
+
+
+def unique_media(items: list[MediaItem]) -> list[MediaItem]:
+    seen: set[str] = set()
+    result: list[MediaItem] = []
+    for item in items:
+        key = item.url or f"{item.kind}:{len(result)}"
+        if item.url and item.url in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result[:MAX_MEDIA_ITEMS]
+
+
+def media_note(media: list[MediaItem]) -> str:
+    kinds = list(dict.fromkeys(m.kind for m in media))
+    return f" [attached: {', '.join(kinds)}]" if kinds else ""
+
+
+def chat_image_data_url(data: bytes, mime: str) -> str | None:
+    """Base64 data URL for the model, or None if the file can't be used."""
+    if Image is None:
+        if mime not in RAW_IMAGE_MIMES or len(data) > RAW_IMAGE_LIMIT:
+            return None
+        return f"data:{mime};base64,{base64.b64encode(data).decode('utf-8')}"
+
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.seek(0)
+            frame = img.convert("RGBA")
+
+        # JPEG has no transparency, so flatten onto white instead of black.
+        flat = Image.new("RGB", frame.size, (255, 255, 255))
+        flat.paste(frame, mask=frame.split()[3])
+        flat.thumbnail((CHAT_IMAGE_SIDE, CHAT_IMAGE_SIDE))
+
+        out = io.BytesIO()
+        flat.save(out, "JPEG", quality=85)
+    except Exception as e:
+        print(f"IMAGE DECODE ERROR: {e!r}")
+        return None
+
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("utf-8")
+
+
+async def build_media_parts(items: list[MediaItem]) -> tuple[list[dict], list[str]]:
+    """Download media for the model. Returns (image_url parts, kinds it cannot view)."""
+    parts: list[dict] = []
+    unseen: list[str] = []
+
+    async with aiohttp.ClientSession() as session:
+        for item in items[:MAX_MEDIA_ITEMS]:
+            if item.kind == "video" or not item.url:
+                unseen.append(item.kind)
+                continue
+
+            try:
+                async with session.get(
+                    item.url, timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    if resp.status >= 400:
+                        print(f"MEDIA ERROR ({resp.status}): {item.url}")
+                        unseen.append(item.kind)
+                        continue
+                    if resp.content_length and resp.content_length > MAX_MEDIA_BYTES:
+                        unseen.append(item.kind)
+                        continue
+
+                    mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if mime in ("", "application/octet-stream"):
+                        mime = item.mime or ""
+
+                    data = await resp.read()
+            except Exception as e:
+                print(f"MEDIA ERROR: {e!r}")
+                unseen.append(item.kind)
+                continue
+
+            if len(data) > MAX_MEDIA_BYTES:
+                unseen.append(item.kind)
+                continue
+
+            # Decoding is CPU work, so keep it off the bot's event loop.
+            data_url = await asyncio.to_thread(chat_image_data_url, data, mime)
+            if data_url is None:
+                unseen.append(item.kind)
+                continue
+
+            parts.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    return parts, unseen
+
+
+# ─── CHAT HELPERS ────────────────────────────────────────
+def build_system_prompt(user_id: int) -> str:
+    return f"{BASE_SYSTEM_PROMPT.strip()}\n\n{get_identity_context(user_id)}"
+
+
+def get_history_window(user_id: int) -> list[dict]:
+    """Recent turns as a copy, always starting with a user turn."""
+    messages = list(user_memory.get(user_id, [])[-HISTORY_WINDOW:])
+    while messages and messages[0]["role"] != "user":
+        messages.pop(0)
+    return messages
+
+
+def remember(user_id: int, user_text: str, reply: str) -> None:
+    """Save a complete user/assistant exchange (never half of one)."""
+    history = user_memory.get(user_id, [])
+    history.append({"role": "user", "content": user_text})
+    history.append({"role": "assistant", "content": reply})
+    user_memory[user_id] = history[-MAX_MEMORY:]
+
+
+def with_reply_context(content: str, reply_context: str | None) -> str:
+    if not reply_context:
+        return content
+    return f'[replying to your earlier message: "{reply_context}"]\n{content}'
+
+
+def strip_inline_media(payload: dict) -> bool:
+    """Remove image parts from the request. Returns True if anything was removed."""
+    last = payload["messages"][-1]
+    content = last.get("content")
+    if not isinstance(content, list):
+        return False
+
+    texts = [p["text"] for p in content if p.get("type") == "text"]
+    kept = [p for p in content if p.get("type") != "image_url"]
+    if len(kept) == len(content):
+        return False
+
+    last["content"] = "\n".join(texts) + "\n[media was attached, but you can't view it]"
+    return True
+
+
+# ─── CHAT (text + media) ─────────────────────────────────
+async def chat_reply(
+    user_id: int,
+    content: str,
+    media: list[MediaItem] | None = None,
+    reply_context: str | None = None,
+    extra_instruction: str | None = None,
+) -> str:
+    media = media or []
+    system_prompt = build_system_prompt(user_id)
+    if extra_instruction:
+        system_prompt += f"\n\n{extra_instruction}"
+    history_turns = get_history_window(user_id)
+
+    media_parts, unseen = await build_media_parts(media) if media else ([], [])
+
+    user_text = with_reply_context(content, reply_context)
+    if unseen:
+        user_text += (
+            f"\n[also attached, but you can't view it: {', '.join(dict.fromkeys(unseen))}]"
+        )
+
+    messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    for m in history_turns:
+        messages.append({"role": m["role"], "content": str(m["content"])})
+
+    if media_parts:
+        messages.append(
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": user_text}] + media_parts,
+            }
+        )
+    else:
+        messages.append({"role": "user", "content": user_text})
+
+    payload = {
+        "model": CHAT_MODEL,
+        "messages": messages,
+        "temperature": 0.85,
+        "top_p": 0.95,
+        "max_tokens": MAX_OUTPUT_TOKENS,
+    }
+    if CHAT_REASONING_EFFORT:
+        payload["reasoning_effort"] = CHAT_REASONING_EFFORT
+
+    data = None
+    last_error: Exception | None = None
+
+    for attempt in range(4):
+        try:
+            data = await chat_generate(payload)
+            break
+        except ChatError as e:
+            last_error = e
+
+            # Daily free allowance used up: retrying can't help until it resets.
+            if e.out_of_credits:
+                raise
+
+            # The model may not accept reasoning_effort, send the request without it.
+            if e.status == 400 and "reasoning_effort" in payload:
+                print("Chat API 400 with reasoning_effort, retrying without it.")
+                payload.pop("reasoning_effort")
+                continue
+
+            # The model may not accept the images (or they were too big).
+            if e.status in (400, 413) and strip_inline_media(payload):
+                print(f"Chat API {e.status} with images, retrying without them.")
+                continue
+
+            # Temporary errors: wait a moment and try again.
+            if e.status in (429, 500, 502, 503, 504) and attempt < 3:
+                # A 429 wants a real pause; a short retry just digs the limit deeper.
+                wait = 10.0 * (attempt + 1) if e.status == 429 else 1.5 * (attempt + 1)
+                print(f"Chat API {e.status}, retrying in {wait:.0f}s...")
+                await asyncio.sleep(wait)
+                continue
+
+            raise
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            last_error = e
+            if attempt < 3:
+                print(f"Chat API request failed ({type(e).__name__}), retrying...")
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+
+    if data is None:
+        raise last_error or RuntimeError("Chat API returned no data")
+
+    if DEBUG_RAW:
+        print(json.dumps(data, indent=2)[:3000])
+
+    reply = sanitize_model_response(extract_reply_text(data))
+
+    if reply:
+        remember(user_id, f"{content}{media_note(media)}".strip(), reply)
+
+    return reply[:DISCORD_MAX_LEN] or "brain lag 💔"
+
+
+# ─── CLOUDFLARE IMAGE SYSTEM ─────────────────────────────
+# FLUX.1 [schnell] makes new images from text (JSON request, square output).
+# FLUX.2 [klein] 4B edits / restyles when reference images are given (multipart request).
+GEN_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+EDIT_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+
+SCHNELL_STEPS = 4          # default 4, max 8 (more steps = slower, little gain)
+SCHNELL_MAX_PROMPT = 2048  # schnell rejects prompts longer than this
+
+# klein is a distilled model: its step count is fixed at 4, so none is sent.
+IMAGE_SIDE = 1024  # longest side of an edited image
+IMAGE_MIN_SIDE, IMAGE_MAX_SIDE = 256, 1920  # width/height range klein accepts
+
+# klein takes up to 4 reference images, each up to 512x512.
+MAX_REFERENCES = 4
+REF_MAX_SIDE = 512
+REF_MAX_BYTES = 15 * 1024 * 1024
+
+image_lock = asyncio.Lock()
+last_request_time = 0.0
+MIN_DELAY = 10  # seconds between image requests, protects the free daily allowance
+
+
+def image_url(model: str) -> str:
+    return (
+        f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}"
+        f"/ai/run/{model}"
+    )
+
+
+class ImageError(RuntimeError):
+    def __init__(self, status: int, body: str):
+        super().__init__(f"Cloudflare image failed ({status}): {body[:500]}")
+        self.status = status
+        self.body = body
+
+    @property
+    def out_of_credits(self) -> bool:
+        # Cloudflare reports a used-up daily free allowance as error 4006.
+        text = self.body.lower()
+        return "daily free allocation" in text or "4006" in text
+
+
+def prepare_reference(data: bytes, mime: str) -> tuple[bytes, str, tuple[int, int] | None] | None:
+    """Shrink a reference image to what klein accepts (512px max side).
+    Returns (bytes, mime type, size) or None if the file can't be read.
+    Animated files use their first frame."""
+    if Image is None:
+        return data, mime or "image/png", None
+
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.seek(0)
+            frame = img.convert("RGBA")
+
+        # Flatten transparency onto white so stickers don't turn black.
+        flat = Image.new("RGB", frame.size, (255, 255, 255))
+        flat.paste(frame, mask=frame.split()[3])
+        flat.thumbnail((REF_MAX_SIDE, REF_MAX_SIDE))
+
+        out = io.BytesIO()
+        flat.save(out, "PNG")
+    except Exception as e:
+        print(f"REFERENCE DECODE ERROR: {e!r}")
+        return None
+
+    return out.getvalue(), "image/png", flat.size
+
+
+async def fetch_references(items: list[MediaItem]) -> list[tuple[bytes, str, tuple[int, int] | None]]:
+    """Download and prepare the images to use as references (videos and
+    anything unreadable are skipped)."""
+    refs: list[tuple[bytes, str, tuple[int, int] | None]] = []
+
+    async with aiohttp.ClientSession() as session:
+        for item in items:
+            if len(refs) >= MAX_REFERENCES:
+                break
+            if not item.url or item.kind == "video":
+                continue
+
+            try:
+                async with session.get(
+                    item.url, timeout=aiohttp.ClientTimeout(total=30)
+                ) as resp:
+                    if resp.status >= 400:
+                        print(f"REFERENCE ERROR ({resp.status}): {item.url}")
+                        continue
+                    if resp.content_length and resp.content_length > REF_MAX_BYTES:
+                        continue
+                    data = await resp.read()
+                    mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            except Exception as e:
+                print(f"REFERENCE ERROR: {e!r}")
+                continue
+
+            if len(data) > REF_MAX_BYTES:
+                continue
+
+            # Decoding is CPU work, so keep it off the bot's event loop.
+            prepared = await asyncio.to_thread(prepare_reference, data, mime or item.mime or "")
+            if prepared:
+                refs.append(prepared)
+
+    return refs
+
+
+def output_size(first_ref_size: tuple[int, int] | None) -> tuple[int, int]:
+    """Square by default. When editing, keep the first reference's shape."""
+    if not first_ref_size:
+        return IMAGE_SIDE, IMAGE_SIDE
+
+    w, h = first_ref_size
+    scale = IMAGE_SIDE / max(w, h)
+
+    def snap(v: float) -> int:
+        return min(IMAGE_MAX_SIDE, max(IMAGE_MIN_SIDE, round(v * scale / 16) * 16))
+
+    return snap(w), snap(h)
+
+
+def decode_image_response(data: dict) -> bytes:
+    result = data.get("result") if isinstance(data.get("result"), dict) else data
+    image = result.get("image")
+
+    if data.get("success") is False or not isinstance(image, str) or not image:
+        raise RuntimeError(f"Cloudflare returned no image: {str(data)[:300]}")
+
+    if image.startswith("data:"):
+        image = image.split(",", 1)[1]
+
+    return base64.b64decode(image)
+
+
+async def read_image_response(response: aiohttp.ClientResponse) -> bytes:
+    """Cloudflare answers with JSON holding a base64 image, or raw image bytes."""
+    if (response.content_type or "").startswith("image/"):
+        return await response.read()
+    return decode_image_response(await response.json(content_type=None))
+
+
+def image_extension(data: bytes) -> str:
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data.startswith(b"\xff\xd8"):
+        return "jpg"
+    if data[:4] == b"GIF8":
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return "png"
+
+
+def finish_image(img_bytes: bytes, label: str) -> discord.File:
+    if len(img_bytes) < 1000:
+        raise RuntimeError("Cloudflare returned an unexpectedly small image")
+
+    print(f"Cloudflare model used: {label}")
+    return discord.File(io.BytesIO(img_bytes), filename=f"image.{image_extension(img_bytes)}")
+
+
+async def run_schnell(prompt: str) -> discord.File:
+    """New image from text with FLUX.1 [schnell]."""
+    payload = {"prompt": prompt[:SCHNELL_MAX_PROMPT], "steps": SCHNELL_STEPS}
+    headers = {
+        "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            image_url(GEN_MODEL),
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=120),
+        ) as response:
+            if response.status >= 400:
+                raise ImageError(response.status, await response.text())
+            img_bytes = await read_image_response(response)
+
+    return finish_image(img_bytes, "flux-1-schnell")
+
+
+async def run_klein(prompt: str, references: list) -> discord.File:
+    """Edit / restyle reference images with FLUX.2 [klein] 4B."""
+    width, height = output_size(references[0][2] if references else None)
+
+    form = aiohttp.FormData()
+    # klein only accepts multipart/form-data, even for a plain prompt. Giving a
+    # field a content type is what makes FormData send multipart.
+    form.add_field("prompt", prompt, content_type="text/plain")
+    form.add_field("width", str(width))
+    form.add_field("height", str(height))
+
+    # Reference images must be named input_image_0, input_image_1, ...
+    for i, (data, mime, _size) in enumerate(references):
+        ext = "png" if mime == "image/png" else (mime.split("/")[-1] or "png")
+        form.add_field(
+            f"input_image_{i}", data, filename=f"reference_{i}.{ext}", content_type=mime
+        )
+
+    headers = {"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            image_url(EDIT_MODEL),
+            data=form,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=180),
+        ) as response:
+            if response.status >= 400:
+                raise ImageError(response.status, await response.text())
+            img_bytes = await read_image_response(response)
+
+    return finish_image(img_bytes, f"flux-2-klein-4b ({len(references)} reference image(s))")
+
+
+async def generate_image(prompt: str, references: list | None = None) -> discord.File:
+    """References present -> klein (edit). Otherwise -> schnell (plain generation)."""
+    global last_request_time
+
+    async with image_lock:
+        elapsed = time.time() - last_request_time
+        if elapsed < MIN_DELAY:
+            await asyncio.sleep(MIN_DELAY - elapsed)
+
+        try:
+            if references:
+                return await run_klein(prompt, references)
+            return await run_schnell(prompt)
+        finally:
+            # Count failed attempts too, so errors can't bypass the delay.
+            last_request_time = time.time()
+
+
+# ─── SERPER IMAGE SEARCH (Google Images) ─────────────────
+SERPER_URL = "https://google.serper.dev/images"
+SERPER_RESULTS = 10   # Serper charges 1 credit for up to 10 results, 2 for more
+SERPER_TRIES = 8      # results tried (in order) until one downloads
+SERPER_SAFE = "active"  # Google SafeSearch level. Set to "" to not send the option.
+SEARCH_DEADLINE = 40  # seconds before giving up on finding a downloadable image
+SEND_MAX_BYTES = 8 * 1024 * 1024  # stay under Discord's upload limit
+
+# Some sites refuse downloads that don't look like a browser.
+DOWNLOAD_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+
+class SerperError(RuntimeError):
+    def __init__(self, status: int, body: str):
+        super().__init__(f"Serper search failed ({status}): {body[:300]}")
+        self.status = status
+        self.body = body
+
+    @property
+    def out_of_credits(self) -> bool:
+        return "credit" in self.body.lower()
+
+
+async def serper_search(query: str) -> list[dict]:
+    headers = {
+        "X-API-KEY": SERPER_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {"q": query[:200], "num": SERPER_RESULTS}
+    if SERPER_SAFE:
+        payload["safe"] = SERPER_SAFE
+
+    data = None
+    async with aiohttp.ClientSession() as session:
+        while data is None:
+            async with session.post(
+                SERPER_URL,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as response:
+                if response.status >= 400:
+                    error = SerperError(response.status, await response.text())
+
+                    # If Serper doesn't accept the safe option, search without it
+                    # instead of failing the whole command.
+                    if response.status == 400 and "safe" in payload and not error.out_of_credits:
+                        print("Serper 400 with 'safe', retrying without it.")
+                        payload.pop("safe")
+                        continue
+
+                    raise error
+
+                data = await response.json(content_type=None) or {}
+
+    if DEBUG_RAW:
+        print(json.dumps(data, indent=2)[:3000])
+
+    return data.get("images") or []
+
+
+def serper_candidates(result: dict) -> list[str]:
+    """Download links for one result: the original image first, then Google's
+    small thumbnail as a fallback for sites that block the bot."""
+    urls = [result.get("imageUrl"), result.get("thumbnailUrl")]
+    return [u for u in urls if isinstance(u, str) and u.startswith("http")]
+
+
+async def download_image(session: aiohttp.ClientSession, url: str) -> bytes | None:
+    """The image bytes, or None if the link is dead, too big or not a real image."""
+    try:
+        async with session.get(
+            url, headers=DOWNLOAD_HEADERS, timeout=aiohttp.ClientTimeout(total=10)
+        ) as resp:
+            if resp.status >= 400:
+                return None
+
+            ctype = (resp.content_type or "").lower()
+            if not ctype.startswith("image/") or "svg" in ctype:
+                return None
+            if resp.content_length and resp.content_length > SEND_MAX_BYTES:
+                return None
+
+            data = await resp.read()
+    except Exception:
+        return None
+
+    if len(data) < 500 or len(data) > SEND_MAX_BYTES:
+        return None
+    return data
+
+
+async def find_image(query: str) -> tuple[discord.File, str] | None:
+    """Search Google Images through Serper and return (image file, source page
+    link) for the first result that can actually be downloaded, or None."""
+    results = await serper_search(query)
+    deadline = time.monotonic() + SEARCH_DEADLINE
+
+    async with aiohttp.ClientSession() as session:
+        for result in results[:SERPER_TRIES]:
+            for url in serper_candidates(result):
+                if time.monotonic() > deadline:
+                    return None
+
+                data = await download_image(session, url)
+                if data is None:
+                    continue
+
+                page = result.get("link")
+                page = page if isinstance(page, str) and page.startswith("http") else ""
+                print(f"Serper image sent: {url}")
+                return discord.File(io.BytesIO(data), filename=f"image.{image_extension(data)}"), page
+
+    return None
+
+
+# ─── EVENTS ──────────────────────────────────────────────
+@bot.event
+async def on_ready():
+    await bot.change_presence(
+        activity=discord.Activity(
+            type=discord.ActivityType.watching,
+            name="you ping me",
+        )
+    )
+    print(f"Logged in as {bot.user}")
+    if not voice_watchdog.is_running():
+        voice_watchdog.start()
+    await ensure_all_stay_voice_channels()
+
+
+@bot.event
+async def on_disconnect():
+    # Gateway disconnects drop VC. The watchdog re-joins on its own; doing it here
+    # as well added a burst of calls exactly when Discord was already unhappy.
+    return
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if not bot.user or member.id != bot.user.id:
+        return
+
+    vc_id = stay_vc_id_for_guild(member.guild.id)
+    if vc_id is None:
+        return
+
+    # /vc can send the bot elsewhere, and that is where it should be now.
+    target_id = vc_override.get(member.guild.id, vc_id)
+    moved_off_target = after.channel is None or after.channel.id != target_id
+    if moved_off_target:
+        await ensure_stay_voice_channel(vc_id)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.reply("admins only.")
+        return
+    if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+        await ctx.reply("wrong usage.")
+        return
+    print("COMMAND ERROR:", error)
+
+
+async def get_replied_message(message: discord.Message) -> discord.Message | None:
+    """The message this one replies to, fetched if it isn't cached."""
+    ref = message.reference
+    if ref is None or ref.message_id is None:
+        return None
+
+    # Forwarded messages also carry a reference, but they are not replies.
+    ref_type = getattr(ref, "type", None)
+    if ref_type is not None and getattr(ref_type, "name", "") == "forward":
+        return None
+
+    if isinstance(ref.resolved, discord.Message):
+        return ref.resolved
+
+    try:
+        return await message.channel.fetch_message(ref.message_id)
+    except Exception:
+        return None
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+
+    # Run real commands once and stop, so a command that also pings the bot
+    # doesn't trigger a chat reply as well.
+    ctx = await bot.get_context(message)
+    if ctx.valid:
+        await bot.invoke(ctx)
+        return
+
+    if bot.user is None:
+        return
+    bot_id = bot.user.id
+
+    mentions_bot = (
+        f"<@{bot_id}>" in message.content or f"<@!{bot_id}>" in message.content
+    )
+
+    # Replying to one of the bot's messages counts as talking to it, no ping needed.
+    replied_message = await get_replied_message(message)
+    replies_to_bot = (
+        replied_message is not None and replied_message.author.id == bot_id
+    )
+
+    if not (mentions_bot or replies_to_bot):
+        return
+
+    content = (
+        message.content
+        .replace(f"<@{bot_id}>", "")
+        .replace(f"<@!{bot_id}>", "")
+        .strip()
+    )
+
+    media = media_from_message(message)
+    if replied_message is not None:
+        media.extend(media_from_message(replied_message))
+    media = unique_media(media)
+
+    # Tell the model which of its own messages is being answered.
+    reply_context = None
+    if replies_to_bot and replied_message.content:
+        reply_context = replied_message.content.strip()[:200] or None
+
+    # A message with only media is still a valid message.
+    if not content and not media:
+        return
+    if not content:
+        kinds = " + ".join(dict.fromkeys(m.kind for m in media))
+        content = f"(sent {kinds})"
+
+    user_id = message.author.id
+    lower = content.lower()
+
+    # ─── AXEL-ONLY NATURAL-LANGUAGE VOICE CONTROLS ─────────
+    # These trigger only when Axel explicitly mentions Lexi.
+    # Other users' messages continue to the normal AI chat handler below.
+    if mentions_bot and user_id == AXEL_ID and message.guild is not None:
+        if JOIN_VC_RE.search(lower):
+            voice_state = getattr(message.author, "voice", None)
+            channel = voice_state.channel if voice_state else None
+            if not isinstance(channel, discord.VoiceChannel):
+                await message.reply("join a voice channel first.")
+                return
+
+            try:
+                await join_voice(message.guild, channel)
+                await message.reply(f"joined {channel.mention}.")
+            except discord.Forbidden:
+                await message.reply("i'm not allowed to join that voice channel.")
+            except Exception as e:
+                print("VOICE JOIN ERROR:", repr(e))
+                await message.reply("couldn't join your vc.")
+            return
+
+        # Playback controls ("pause rq", "start playing again", "skip", "stop", ...).
+        # The whole message has to look like one of these, so normal chat like
+        # "stop yapping" is not affected.
+        action = parse_music_action(content)
+        if action:
+            if action == "pause":
+                control_reply = pause_music(message.guild)
+            elif action == "resume":
+                control_reply = resume_music(message.guild)
+            elif action == "skip":
+                control_reply = skip_track(message.guild)
+            elif action == "stop":
+                control_reply = stop_music(message.guild)
+            elif action == "queue":
+                control_reply = format_queue(message.guild)
+            else:
+                control_reply = format_now_playing(message.guild)
+
+            await message.reply(control_reply)
+            return
+
+        # "play <song name>" / "sing <song name>" / "queue <song name>": search YouTube
+        # and add the top match to the queue.
+        # "play this" / "sing this" adds a YouTube link instead (in the message, or in
+        # the message Axel replied to).
+        song_match = MUSIC_ADD_RE.match(content)
+        play_phrase = MUSIC_THIS_RE.search(content)
+        if song_match or play_phrase:
+            missing = audio_setup_missing()
+            if missing:
+                await message.reply(
+                    "audio playback isn't set up. Missing: " + ", ".join(missing)
+                    + ". Add the packages to requirements.txt and redeploy."
+                )
+                return
+
+            # Accept a YouTube URL in this message, or in the message Axel replied to.
+            texts_to_check = [content]
+            if replied_message is not None:
+                texts_to_check.append(replied_message.content or "")
+
+            link = None
+            for text_to_check in texts_to_check:
+                for raw_link in re.findall(r"https?://[^\s<>]+", text_to_check):
+                    candidate = raw_link.rstrip(".,!?;:)]}")
+                    if YOUTUBE_RE.match(candidate):
+                        link = candidate
+                        break
+                if link:
+                    break
+
+            # No link: "play Fein" means search for "Fein".
+            query = None
+            if link is None and song_match:
+                wanted = song_match.group(1).strip()
+                if wanted.lower().rstrip(".!?") not in ("this", "it"):
+                    query = wanted[:100]
+
+            if link is None and query is None:
+                await message.reply(
+                    "send a YouTube link with 'play this' or 'sing this', "
+                    "reply to a message containing one, or say 'play <song name>'."
+                )
+                return
+
+            voice_state = getattr(message.author, "voice", None)
+            channel = voice_state.channel if voice_state else None
+            if not isinstance(channel, discord.VoiceChannel):
+                await message.reply("join a voice channel first.")
+                return
+
+            # Only say "ok hear me sing" when it starts right away. When something is
+            # already playing the song waits in the queue and the reply below says so.
+            if query is not None and not music_state(message.guild.id).is_busy():
+                await message.reply(f"ok hear me sing {query}")
+
+            try:
+                item, waits = await enqueue_track(
+                    message.guild, channel, message.channel, link, query
+                )
+                if waits:
+                    await message.reply(f"ok i will sing {query or track_label(item)} next.")
+            except QueueFull:
+                await message.reply("the queue is full.")
+            except discord.opus.OpusNotLoaded:
+                await message.reply(
+                    "voice audio isn't ready: the host is missing the Opus library."
+                )
+            except discord.Forbidden:
+                await message.reply("i'm not allowed to join that voice channel.")
+            except Exception as e:
+                print("VOICE PLAY ERROR:", repr(e))
+                await message.reply(friendly_youtube_error(e))
+            return
+
+    # 🔒 HARD NSFW BLOCK (GLOBAL)
+    # Sits below Axel's voice controls so song titles with words like "bang" or
+    # "smash" are not blocked when he asks for them.
+    if NSFW_ENABLED and contains_nsfw(content):
+        await message.reply("no nih 💔")
+        return
+
+    # 🖼 IMAGE COMMANDS
+    #   create image <prompt>  -> new image with schnell. If images are attached or
+    #                             replied to, they are used as references with klein instead.
+    #   edit image <prompt>    -> klein, needs at least one image to work from
+    command = next((c for c in ("create image", "edit image") if lower.startswith(c)), None)
+    if command:
+        # Allows both "create image: something" and "create image something".
+        prompt = content[len(command):].lstrip(" :").strip()
+
+        if len(prompt) < 5:
+            await message.reply(
+                "give me something real to draw."
+                if command == "create image"
+                else "tell me what to change."
+            )
+            return
+
+        if not IMAGES_ENABLED:
+            await message.reply("image gen isn't set up.")
+            return
+
+        try:
+            references = await fetch_references(media)
+
+            if command == "edit image" and not references:
+                await message.reply("attach an image or reply to one so i can edit it.")
+                return
+
+            await message.reply("ok" if references else "ok wait")
+
+            image_file = await generate_image(prompt, references)
+            await message.reply(file=image_file)
+        except ImageError as e:
+            print("IMAGE ERROR:", e)
+            await message.reply(
+                "out of image credits for today 💔" if e.out_of_credits else "lowk im too busy rn"
+            )
+        except Exception as e:
+            print("IMAGE ERROR:", repr(e))
+            await message.reply("lowk im too busy rn")
+
+        return
+
+    # 🔎 FIND IMAGE
+    #   find image <what to look for>  -> searches Google Images (Serper) and sends the
+    #                                     first result that downloads, with a link to its source
+    if lower.startswith("find image"):
+        # Allows both "find image: something" and "find image something".
+        query = content[len("find image"):].lstrip(" :").strip()
+
+        if len(query) < 2:
+            await message.reply("find what?")
+            return
+
+        if not SEARCH_ENABLED:
+            await message.reply("image search isn't set up.")
+            return
+
+        try:
+            async with message.channel.typing():
+                found = await find_image(query)
+
+            if found is None:
+                await message.reply("it doesn't exists blud")
+                return
+
+            image_file, page_url = found
+            # <...> stops Discord from also embedding the source page.
+            await message.reply(file=image_file)
+        except SerperError as e:
+            print("SEARCH ERROR:", e)
+            if e.out_of_credits:
+                reply_text = "out of search credits 💔"
+            elif e.status == 429:
+                reply_text = "slow down nga let me rest"
+            else:
+                reply_text = "lowk im too tired rn"
+            await message.reply(reply_text)
+        except Exception as e:
+            print("SEARCH ERROR:", repr(e))
+            await message.reply("lowk im too tired rn")
+
+        return
+
+    # Anyone but Axel asking Lexi for voice chat or music (join, play, queue, pause,
+    # resume, skip, stop) goes to the AI, which is told to turn them down.
+    extra_instruction = None
+    if user_id != AXEL_ID and is_music_request(content):
+        extra_instruction = MUSIC_REFUSAL_NOTE
+
+    # 💬 CHAT (Cloudflare: text, images, GIFs and stickers)
+    try:
+        async with message.channel.typing():
+            reply = await chat_reply(
+                user_id, content, media, reply_context, extra_instruction
+            )
+        await message.reply(reply)
+    except ChatError as e:
+        print("CHAT ERROR:", repr(e))
+        await message.reply(
+            "out of brain power for today 💔" if e.out_of_credits else "brain lag."
+        )
+    except Exception as e:
+        # repr() so empty-message errors (like timeouts) still show their type.
+        print("CHAT ERROR:", repr(e))
+        await message.reply("brain lag.")
+
+
+# ─── COMMANDS ────────────────────────────────────────────
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def clearmemory(ctx, member: discord.Member):
+    user_memory.pop(member.id, None)
+    await ctx.reply(f"memory wiped for {member.display_name}")
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def nsfwfilter(ctx, mode: str):
+    """+nsfwfilter on  -> filter ON (NSFW is blocked)
+    +nsfwfilter off -> filter OFF (NSFW is allowed)"""
+    global NSFW_ENABLED
+
+    mode = mode.lower()
+    if mode == "on":
+        NSFW_ENABLED = True
+        await ctx.reply("🔒 NSFW filter ON.")
+    elif mode == "off":
+        NSFW_ENABLED = False
+        await ctx.reply("🔓 NSFW filter OFF.")
+    else:
+        await ctx.reply("Usage: +nsfwfilter on | off")
+
+
+# ─── OWNER-ONLY SLASH COMMANDS (/vc, /stimme) ────────────
+YOUTUBE_RE = re.compile(
+    r"^https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+$", re.IGNORECASE
+)
+# "play <song name>" searches YouTube, compares this many top results and plays the
+# most viewed one. Set to 1 to always play YouTube's first result instead.
+SEARCH_CANDIDATES = 5
+
+# Axel's voice and music requests, as he types them after pinging Lexi.
+JOIN_VC_RE = re.compile(
+    r"\bjoin\s+(?:my\s+)?(?:vc|voice(?:\s+chat|\s+channel))\b", re.IGNORECASE
+)
+# "play fein" / "sing fein" / "queue fein": a song name to add to the queue.
+MUSIC_ADD_RE = re.compile(
+    r"^\s*(?:(?:please|pls)\s+)?(?:play|sing|queue)\s+(.+?)\s*$", re.IGNORECASE | re.DOTALL
+)
+# "play this" / "sing it": the song is a YouTube link in the message or the replied one.
+MUSIC_THIS_RE = re.compile(r"\b(?:sing|play)\s+(?:this|it)\b", re.IGNORECASE)
+
+_POLITE = r"(?:(?:please|pls)\s+)?"
+_END = r"\s*[.!?]*\s*$"
+_THE_SONG = r"(?:the\s+)?(?:music|song|track)"
+_EXTRA = r"(?:rq|real\s+quick|now|please|pls|for\s+a\s+(?:sec|second|moment|minute|min))"
+
+# Whole-message playback controls. They have to be the entire message, so chat like
+# "stop yapping" does not match.
+MUSIC_ACTIONS: list[tuple[str, re.Pattern]] = [
+    # "pause", "pause rq", "pause this", "pause the music"
+    ("pause", re.compile(
+        rf"^\s*{_POLITE}pause(?:\s+(?:{_EXTRA}|this|it|that|{_THE_SONG}))*{_END}",
+        re.IGNORECASE,
+    )),
+    # "play", "start playing again", "start singing again", "resume", "continue"
+    ("resume", re.compile(
+        rf"^\s*{_POLITE}(?:resume|unpause|continue|(?:start|keep)\s+(?:playing|singing)|play|sing)"
+        rf"(?:\s+(?:{_EXTRA}|again|{_THE_SONG}))*{_END}",
+        re.IGNORECASE,
+    )),
+    # "skip", "skip this", "next", "next song"
+    ("skip", re.compile(
+        rf"^\s*{_POLITE}(?:skip|next)(?:\s+(?:{_EXTRA}|this|it|that|one|{_THE_SONG}))*{_END}",
+        re.IGNORECASE,
+    )),
+    # "stop", "stop playing", "stop singing", "stop the music"
+    ("stop", re.compile(
+        rf"^\s*{_POLITE}stop(?:\s+(?:{_EXTRA}|playing|singing|{_THE_SONG}))*{_END}",
+        re.IGNORECASE,
+    )),
+    # "queue", "show the queue"
+    ("queue", re.compile(rf"^\s*{_POLITE}(?:show\s+)?(?:the\s+)?queue{_END}", re.IGNORECASE)),
+    # "now playing", "what's playing"
+    ("nowplaying", re.compile(
+        rf"^\s*{_POLITE}(?:now\s*playing|what(?:'s|\s+is)\s+playing){_END}", re.IGNORECASE
+    )),
+]
+
+
+def parse_music_action(text: str) -> str | None:
+    """pause / resume / skip / stop / queue / nowplaying, or None if the message
+    isn't one of those playback controls."""
+    for name, pattern in MUSIC_ACTIONS:
+        if pattern.match(text):
+            return name
+    return None
+
+
+def is_music_request(text: str) -> bool:
+    """True when a message asks Lexi for voice chat or music. Anyone can ask, but only
+    Axel is allowed to: everyone else gets turned down by the AI."""
+    return bool(
+        JOIN_VC_RE.search(text)
+        or parse_music_action(text)
+        or MUSIC_ADD_RE.match(text)
+        or MUSIC_THIS_RE.search(text)
+    )
+
+
+MUSIC_REFUSAL_NOTE = (
+    "IMPORTANT: this person just tried to make you do a voice chat or music thing "
+    "(join vc, play, sing, queue, pause, resume, skip or stop a song). "
+    "Only Axel can make you do that, and this person is not Axel. Do not agree and do "
+    "not offer to do it. Reply with one short, dismissive, negative line in your usual "
+    "style, like 'ur not him lol' or 'ur not axel'."
+)
+
+# Videos are downloaded before they are played, so refuse very long ones (and live
+# streams, which never end). Raise this if you want to play longer videos.
+MAX_TRACK_SECONDS = 3600
+
+# Optional. YouTube often blocks hosting IPs unless yt-dlp has cookies exported from
+# a browser (Netscape format) and a Deno binary to solve its JavaScript checks.
+COOKIES_FILE = os.getenv("YTDLP_COOKIES", "cookies.txt")
+DENO_PATH = os.getenv("DENO_PATH")
+
+
+def find_ffmpeg() -> str | None:
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:
+        import imageio_ffmpeg  # pip package that ships its own ffmpeg binary
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+FFMPEG_PATH = find_ffmpeg()
+_FFMPEG_LIBOPUS: bool | None = None
+
+
+def ffmpeg_supports_libopus() -> bool:
+    """Check whether this FFmpeg executable can encode Opus itself.
+
+    Only needed as a fallback: YouTube's audio is normally already Opus and is
+    passed to Discord untouched, which needs no encoder at all. A video whose best
+    audio is some other codec has to be encoded, and that needs libopus.
+    """
+    global _FFMPEG_LIBOPUS
+    if _FFMPEG_LIBOPUS is not None:
+        return _FFMPEG_LIBOPUS
+    if FFMPEG_PATH is None:
+        _FFMPEG_LIBOPUS = False
+        return False
+
+    try:
+        result = subprocess.run(
+            [FFMPEG_PATH, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        _FFMPEG_LIBOPUS = result.returncode == 0 and bool(
+            re.search(r"\blibopus\b", result.stdout)
+        )
+    except Exception as exc:
+        print("FFMPEG ENCODER CHECK ERROR:", repr(exc))
+        _FFMPEG_LIBOPUS = False
+
+    print(f"FFmpeg libopus encoder available: {_FFMPEG_LIBOPUS}")
+    return _FFMPEG_LIBOPUS
+
+
+def audio_setup_missing() -> list[str]:
+    """Return the audio dependencies that are unavailable on this host."""
+    missing = []
+    if yt_dlp is None:
+        missing.append("yt-dlp")
+    if FFMPEG_PATH is None:
+        missing.append("FFmpeg (install imageio-ffmpeg)")
+    return missing
+
+
+if yt_dlp is None:
+    print("WARNING: yt-dlp is not installed, /stimme is disabled.")
+if FFMPEG_PATH is None:
+    print("WARNING: ffmpeg not found (install imageio-ffmpeg), /stimme is disabled.")
+
+
+def is_axel(interaction: discord.Interaction) -> bool:
+    return interaction.user.id == AXEL_ID
+
+
+async def refuse_non_axel(interaction: discord.Interaction) -> None:
+    """Anyone but Axel who tries an owner-only command gets a negative reply from the
+    AI, posted in the channel for everyone to see."""
+    command_name = interaction.command.name if interaction.command else "a command"
+    reply = "ur not him lol"  # used if the AI can't answer
+
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        reply = await chat_reply(
+            interaction.user.id,
+            f"(tried to use your /{command_name} command)",
+            None,
+            None,
+            MUSIC_REFUSAL_NOTE,
+        )
+    except Exception as e:
+        print("REFUSAL ERROR:", repr(e))
+
+    try:
+        await interaction.followup.send(reply)
+    except Exception as e:
+        print("REFUSAL SEND ERROR:", repr(e))
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        await refuse_non_axel(interaction)
+        return
+
+    print("SLASH ERROR:", repr(error))
+    text = "something broke."
+
+    if interaction.response.is_done():
+        await interaction.followup.send(text)
+    else:
+        await interaction.response.send_message(text)
+
+
+def member_voice_channel(interaction: discord.Interaction) -> discord.VoiceChannel | None:
+    voice = getattr(interaction.user, "voice", None)
+    channel = voice.channel if voice else None
+    return channel if isinstance(channel, discord.VoiceChannel) else None
+
+
+async def join_voice(guild: discord.Guild, channel: discord.VoiceChannel) -> None:
+    """Move (or connect) the bot to this channel and make it the bot's spot for now."""
+    home_id = stay_vc_id_for_guild(guild.id)
+
+    # The watchdog keeps the bot in its configured channel, so point it at this one.
+    # Joining the configured channel itself clears the override.
+    if channel.id == home_id:
+        vc_override.pop(guild.id, None)
+    else:
+        vc_override[guild.id] = channel.id
+
+    async with _lock_for(home_id if home_id is not None else guild.id):
+        voice_client = guild.voice_client
+
+        if voice_client and voice_client.is_connected():
+            if voice_client.channel is None or voice_client.channel.id != channel.id:
+                await voice_client.move_to(channel)
+            return
+
+        if voice_client:
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+
+        await channel.connect(self_deaf=True)
+
+
+class TrackRejected(Exception):
+    """A video that is deliberately not played (too long, or a live stream)."""
+
+
+def ytdlp_base_options() -> dict:
+    """Options shared by the YouTube search and download calls."""
+    opts = {
+        "quiet": True,
+        "no_warnings": not YTDLP_DEBUG,
+        "socket_timeout": 15,
+    }
+    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
+        opts["cookiefile"] = COOKIES_FILE
+    if DENO_PATH:
+        opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
+    return opts
+
+
+def find_popular_youtube(query: str) -> tuple[str, str | None]:
+    """Blocking (run it in a thread): search YouTube and return (link, title) of the
+    most viewed match among the top results, skipping live streams and very long videos."""
+    opts = ytdlp_base_options()
+    opts.update({"extract_flat": "in_playlist", "skip_download": True})
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{SEARCH_CANDIDATES}:{query}", download=False)
+
+    entries = [e for e in ((info or {}).get("entries") or []) if e]
+    playable = [
+        e for e in entries
+        if not e.get("is_live")
+        and e.get("live_status") not in ("is_live", "is_upcoming")
+        and (e.get("duration") or 0) <= MAX_TRACK_SECONDS
+    ]
+    if not playable:
+        raise TrackRejected("couldn't find anything playable for that.")
+
+    best = max(playable, key=lambda e: e.get("view_count") or 0)
+    print(
+        f"YOUTUBE SEARCH {query!r}: picked {best.get('title')!r} "
+        f"({best.get('view_count')} views, {len(playable)} candidates)"
+    )
+
+    title = best.get("title") if isinstance(best.get("title"), str) else None
+    video_id = best.get("id")
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}", title
+    url = best.get("url")
+    if isinstance(url, str) and url.startswith("http"):
+        return url, title
+    raise RuntimeError("yt-dlp search returned no link")
+
+
+def fetch_youtube_title(link: str) -> str | None:
+    """Blocking (run it in a thread): the title of one video, without downloading it
+    or choosing a format. Returns None if it can't be looked up. Only used so the
+    queue can show a name for songs that are waiting."""
+    opts = ytdlp_base_options()
+    opts.update({"skip_download": True, "noplaylist": True})
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(link, download=False, process=False)
+    except Exception as e:
+        print("TITLE LOOKUP ERROR:", repr(e))
+        return None
+
+    title = (info or {}).get("title")
+    return title if isinstance(title, str) and title else None
+
+
+def download_youtube_audio(link: str) -> dict:
+    """Blocking (run it in a thread): download the audio of one video into a temp
+    folder with yt-dlp. Returns {"title", "path", "folder", "is_opus"}. The caller
+    deletes the folder once the audio has been played."""
+    folder = tempfile.mkdtemp(prefix="stimme_")
+    opts = ytdlp_base_options()
+    opts.update({
+        # YouTube's best audio is Opus. Taking it as it is means it can be handed to
+        # Discord untouched, with no encoder needed. Anything else is a fallback.
+        "format": "bestaudio[acodec=opus]/bestaudio/best",
+        "noplaylist": True,
+        # A bare playlist link must not download the whole playlist.
+        "playlist_items": "1",
+        "outtmpl": os.path.join(folder, "audio.%(ext)s"),
+        # Videos that fail this filter are skipped instead of downloaded.
+        "match_filter": yt_dlp.utils.match_filter_func(
+            f"duration <=? {MAX_TRACK_SECONDS} & !is_live"
+        ),
+    })
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(link, download=True)
+
+        # A bare playlist link comes back as a list holding the first video.
+        if info and info.get("entries"):
+            info = next((e for e in info["entries"] if e), None)
+        info = info or {}
+
+        files = [
+            name for name in os.listdir(folder)
+            if not name.endswith((".part", ".ytdl", ".temp"))
+        ]
+        if not files:
+            if info.get("is_live") or (info.get("duration") or 0) > MAX_TRACK_SECONDS:
+                raise TrackRejected(
+                    f"that one is too long or live, i only play up to {MAX_TRACK_SECONDS // 60} minutes."
+                )
+            raise RuntimeError("yt-dlp downloaded no audio")
+
+        downloads = info.get("requested_downloads") or []
+        acodec = (downloads[0].get("acodec") if downloads else None) or info.get("acodec") or ""
+
+        biggest = max(files, key=lambda name: os.path.getsize(os.path.join(folder, name)))
+        return {
+            "title": info.get("title") or "that",
+            "path": os.path.join(folder, biggest),
+            "folder": folder,
+            "is_opus": "opus" in str(acodec).lower(),
+        }
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def friendly_youtube_error(error: Exception) -> str:
+    if isinstance(error, PermissionError):
+        return f"i can't be heard in that channel: {error}."
+    if isinstance(error, TrackRejected):
+        return str(error)
+
+    text = str(error).lower()
+    if "confirm your age" in text or "age-restricted" in text or "age restricted" in text:
+        return "that video is age restricted, it needs a cookies.txt."
+    if "not a bot" in text or "sign in" in text:
+        return "youtube blocked this server (bot check). it needs a cookies.txt."
+    if "private" in text or "unavailable" in text:
+        return "can't play that video."
+    if "cannot encode" in text:
+        return "that video's audio needs an encoder this host's ffmpeg doesn't have. try another one."
+    if "ffmpeg stopped" in text:
+        return "ffmpeg couldn't play the downloaded audio. check the host console logs."
+    return "couldn't get the audio from that link. check the host console logs."
+
+
+def check_can_speak(guild: discord.Guild, voice_client: discord.VoiceClient) -> None:
+    """Raise PermissionError with the reason if Discord would keep the bot silent."""
+    me = guild.me
+    channel = voice_client.channel
+    if me is None or channel is None:
+        return
+
+    permissions = channel.permissions_for(me)
+    if not permissions.speak:
+        raise PermissionError("i'm missing the Speak permission")
+    # Bots can only talk by voice activity, so channels that disable it silence them.
+    if not permissions.use_voice_activation:
+        raise PermissionError("i'm missing the Use Voice Activity permission")
+
+    voice_state = me.voice
+    if voice_state is not None and voice_state.mute:
+        raise PermissionError("i'm server-muted")
+
+
+def read_log_tail(path: str, limit: int = 600) -> str:
+    try:
+        with open(path, "rb") as log:
+            return log.read().decode("utf-8", errors="replace").strip()[-limit:]
+    except Exception:
+        return ""
+
+
+# ─── MUSIC QUEUE ─────────────────────────────────────────
+MAX_QUEUE = 25  # songs waiting in line, not counting the one that is playing
+VOICE_RECONNECT_WAIT = 20  # seconds to wait for the bot to get back into voice between songs
+
+
+@dataclass
+class QueueItem:
+    link: str
+    title: str | None = None  # filled in once known (search result, lookup or download)
+
+
+class MusicState:
+    """Everything one server needs for its queue."""
+
+    def __init__(self) -> None:
+        self.queue: deque[QueueItem] = deque()
+        self.current: QueueItem | None = None
+        self.task: asyncio.Task | None = None
+        # Where "playing: ..." and error messages are sent (the last channel used).
+        self.channel: discord.abc.Messageable | None = None
+        # Set by skip / stop so the player doesn't treat the early end as a failure.
+        self.interrupted = False
+
+    def is_busy(self) -> bool:
+        return self.current is not None or bool(self.queue)
+
+    async def say(self, text: str) -> None:
+        if self.channel is None:
+            return
+        try:
+            await self.channel.send(text)
+        except Exception as e:
+            print("MUSIC MESSAGE ERROR:", repr(e))
+
+
+music_states: dict[int, MusicState] = {}
+
+
+def music_state(guild_id: int) -> MusicState:
+    state = music_states.get(guild_id)
+    if state is None:
+        state = MusicState()
+        music_states[guild_id] = state
+    return state
+
+
+def get_voice_client(guild: discord.Guild) -> discord.VoiceClient | None:
+    voice_client = guild.voice_client
+    if voice_client is not None and voice_client.is_connected():
+        return voice_client
+    return None
+
+
+async def wait_for_voice(guild: discord.Guild) -> bool:
+    """Wait a little for the bot to be back in voice (the watchdog re-joins on its own)."""
+    for _ in range(VOICE_RECONNECT_WAIT):
+        if get_voice_client(guild) is not None:
+            return True
+        await asyncio.sleep(1)
+    return False
+
+
+async def play_item(guild: discord.Guild, state: MusicState, item: QueueItem) -> None:
+    """Download one queued song, play it, and return when it has finished (or was
+    skipped). Playing a local file means FFmpeg never has to fetch YouTube's signed
+    stream URLs itself, which is what usually fails on hosting IPs."""
+    if yt_dlp is None:
+        raise RuntimeError("yt-dlp is not installed")
+    if FFMPEG_PATH is None:
+        raise RuntimeError("FFmpeg executable was not found")
+
+    voice_client = get_voice_client(guild)
+    if voice_client is None:
+        raise RuntimeError("the bot is not connected to voice")
+
+    # Joining and being heard are different things: check before spending time downloading.
+    check_can_speak(guild, voice_client)
+
+    track = await asyncio.to_thread(download_youtube_audio, item.link)
+    item.title = track["title"]
+    folder = track["folder"]
+
+    # The song may have been skipped while it was still downloading.
+    if state.interrupted:
+        shutil.rmtree(folder, ignore_errors=True)
+        return
+
+    voice_client = get_voice_client(guild)
+    if voice_client is None:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise RuntimeError("the bot is not connected to voice")
+
+    log_path = os.path.join(folder, "ffmpeg.log")
+    result = {"tail": ""}
+    err_log = None
+
+    try:
+        if not track["is_opus"] and not ffmpeg_supports_libopus():
+            raise RuntimeError(
+                "cannot encode that audio: it is not Opus and this FFmpeg build "
+                "has no libopus encoder"
+            )
+
+        err_log = open(log_path, "wb")  # FFmpeg's warnings and errors go here
+        if track["is_opus"]:
+            # Already Opus (what YouTube normally serves): pass it to Discord as it is.
+            # No encoder is involved, so this works on FFmpeg builds without libopus.
+            source = discord.FFmpegOpusAudio(
+                track["path"],
+                executable=FFMPEG_PATH,
+                codec="copy",
+                options="-vn",
+                stderr=err_log,
+            )
+        else:
+            source = discord.FFmpegOpusAudio(
+                track["path"],
+                executable=FFMPEG_PATH,
+                bitrate=128,
+                options="-vn",
+                stderr=err_log,
+            )
+    except Exception:
+        if err_log is not None:
+            err_log.close()
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def after(error: Exception | None) -> None:
+        # Runs in the player's thread, so it must not touch asyncio objects directly.
+        try:
+            err_log.close()
+        except Exception:
+            pass
+        result["tail"] = read_log_tail(log_path)
+        if error:
+            print("PLAYER ERROR:", repr(error))
+        print("PLAYER FINISHED. ffmpeg said:", result["tail"] or "(nothing)")
+        shutil.rmtree(folder, ignore_errors=True)
+        loop.call_soon_threadsafe(done.set)
+
+    print(
+        "STARTING VOICE PLAYBACK:",
+        f"title={track['title']!r}",
+        f"file={os.path.basename(track['path'])!r}",
+        f"mode={'opus passthrough' if track['is_opus'] else 'encode'}",
+        f"channel={getattr(voice_client.channel, 'id', None)}",
+    )
+
+    try:
+        voice_client.play(source, after=after)
+    except Exception:
+        try:
+            err_log.close()
+        except Exception:
+            pass
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+    # If FFmpeg dies right away, say so instead of claiming the song is playing.
+    try:
+        await asyncio.wait_for(done.wait(), timeout=3)
+    except asyncio.TimeoutError:
+        pass
+    else:
+        if state.interrupted:
+            return  # skipped or stopped within the first seconds, that's fine
+        raise RuntimeError(
+            f"ffmpeg stopped right away: {result['tail'] or 'no error output'}"
+        )
+
+    await state.say(f"playing: {item.title}")
+
+    # Wait until the song ends, is skipped, or the connection drops.
+    await done.wait()
+
+
+async def music_loop(guild: discord.Guild, state: MusicState) -> None:
+    """Plays the queue one song after another until it is empty."""
+    try:
+        while state.queue:
+            item = state.queue.popleft()
+            state.current = item
+            state.interrupted = False
+
+            try:
+                if not await wait_for_voice(guild):
+                    # Keep the song so it plays once the bot is back and a song is added.
+                    state.queue.appendleft(item)
+                    await state.say("lost my voice connection. add a song to get the queue going again.")
+                    break
+
+                await play_item(guild, state, item)
+            except Exception as e:
+                print("MUSIC ERROR:", repr(e))
+                await state.say(friendly_youtube_error(e))
+            finally:
+                state.current = None
+    finally:
+        state.task = None
+
+
+def start_music_loop(guild: discord.Guild, state: MusicState) -> None:
+    if state.task is None or state.task.done():
+        state.task = asyncio.create_task(music_loop(guild, state))
+
+
+class QueueFull(Exception):
+    """The queue already holds MAX_QUEUE songs."""
+
+
+async def enqueue_track(
+    guild: discord.Guild,
+    voice_channel: discord.VoiceChannel,
+    text_channel: discord.abc.Messageable | None,
+    link: str | None,
+    query: str | None,
+) -> tuple[QueueItem, bool]:
+    """Join the voice channel, add a song (a link or a search) to the queue and make
+    sure the player is running. Returns (the queued song, True if it has to wait in
+    line behind another song). When it doesn't wait, the player announces it as soon
+    as it starts."""
+    state = music_state(guild.id)
+    if text_channel is not None:
+        state.channel = text_channel
+
+    if len(state.queue) >= MAX_QUEUE:
+        raise QueueFull
+
+    await join_voice(guild, voice_channel)
+
+    title = None
+    if query is not None:
+        link, title = await asyncio.to_thread(find_popular_youtube, query)
+    elif state.is_busy():
+        # Waiting songs get a name in the queue. A song that starts now is named by its download.
+        title = await asyncio.to_thread(fetch_youtube_title, link)
+
+    if len(state.queue) >= MAX_QUEUE:
+        raise QueueFull
+
+    waits = state.is_busy()
+    item = QueueItem(link, title)
+    state.queue.append(item)
+    start_music_loop(guild, state)
+    return item, waits
+
+
+def track_label(item: QueueItem) -> str:
+    """A short, safe-to-post name for a song."""
+    if item.title:
+        text = discord.utils.escape_markdown(item.title)
+        return text if len(text) <= 80 else text[:77] + "..."
+    return f"<{item.link}>"  # <> stops Discord from embedding the link
+
+
+def pause_music(guild: discord.Guild) -> str:
+    voice_client = get_voice_client(guild)
+    if voice_client is None:
+        return "i'm not in a voice channel."
+    if voice_client.is_paused():
+        return "already paused."
+    if not voice_client.is_playing():
+        return "nothing is playing."
+
+    voice_client.pause()
+    return "ok."
+
+
+def resume_music(guild: discord.Guild) -> str:
+    voice_client = get_voice_client(guild)
+    if voice_client is None:
+        return "i'm not in a voice channel."
+    if voice_client.is_paused():
+        voice_client.resume()
+        return "okk."
+    if voice_client.is_playing():
+        return "it's already playing."
+    return "nothing is paused. tell me what to play."
+
+
+def skip_track(guild: discord.Guild) -> str:
+    state = music_states.get(guild.id)
+    if state is None or state.current is None:
+        return "nothing is playing."
+
+    # Flag first: the song may still be downloading, in which case there is nothing
+    # to stop yet and the player drops it as soon as the download finishes.
+    state.interrupted = True
+    voice_client = get_voice_client(guild)
+    if voice_client is not None and (voice_client.is_playing() or voice_client.is_paused()):
+        voice_client.stop()
+
+    return "ok."
+
+
+def stop_music(guild: discord.Guild) -> str:
+    state = music_states.get(guild.id)
+    if state is None or not state.is_busy():
+        return "nothing to stop."
+
+    state.queue.clear()
+    state.interrupted = True
+    voice_client = get_voice_client(guild)
+    if voice_client is not None and (voice_client.is_playing() or voice_client.is_paused()):
+        voice_client.stop()
+
+    return "ok stopped."
+
+
+def format_queue(guild: discord.Guild) -> str:
+    state = music_states.get(guild.id)
+    if state is None or not state.is_busy():
+        return "the queue is empty."
+
+    voice_client = get_voice_client(guild)
+    lines = []
+    if state.current is not None:
+        label = "paused" if voice_client is not None and voice_client.is_paused() else "now playing"
+        lines.append(f"{label}: {track_label(state.current)}")
+
+    upcoming = list(state.queue)
+    for number, item in enumerate(upcoming[:10], start=1):
+        lines.append(f"{number}. {track_label(item)}")
+    if len(upcoming) > 10:
+        lines.append(f"...and {len(upcoming) - 10} more")
+    if not upcoming:
+        lines.append("nothing queued after this.")
+
+    return "\n".join(lines)
+
+
+def format_now_playing(guild: discord.Guild) -> str:
+    state = music_states.get(guild.id)
+    if state is None or state.current is None:
+        return "nothing is playing."
+
+    voice_client = get_voice_client(guild)
+    label = "paused" if voice_client is not None and voice_client.is_paused() else "now playing"
+    return f"{label}: {track_label(state.current)}"
+
+
+# ─── SLASH COMMANDS ──────────────────────────────────────
+@bot.tree.command(name="vc", description="Make the bot join your voice channel")
+@app_commands.guild_only()
+@app_commands.check(is_axel)
+async def vc_command(interaction: discord.Interaction):
+    channel = member_voice_channel(interaction)
+    if channel is None:
+        await interaction.response.send_message("join a voice channel first.")
+        return
+
+    await interaction.response.defer()
+    try:
+        await join_voice(interaction.guild, channel)
+    except discord.Forbidden:
+        await interaction.followup.send("i'm not allowed to join that channel.")
+    except Exception as e:
+        print("VC COMMAND ERROR:", repr(e))
+        await interaction.followup.send("couldn't join.")
+    else:
+        await interaction.followup.send(f"joined {channel.name}.")
+
+
+@bot.tree.command(name="stimme", description="Add the audio of a YouTube link to the queue")
+@app_commands.describe(link="YouTube video link")
+@app_commands.guild_only()
+@app_commands.check(is_axel)
+async def stimme_command(interaction: discord.Interaction, link: str):
+    await interaction.response.defer()
+
+    missing = audio_setup_missing()
+    if missing:
+        await interaction.followup.send(
+            "audio playback isn't set up. Missing: " + ", ".join(missing)
+            + ". Add the packages to requirements.txt and redeploy."
+        )
+        return
+
+    link = link.strip().strip("<>")
+    if not YOUTUBE_RE.match(link):
+        await interaction.followup.send("that's not a youtube link.")
+        return
+
+    channel = member_voice_channel(interaction)
+    if channel is None:
+        await interaction.followup.send("join a voice channel first.")
+        return
+
+    try:
+        # Joins your channel if the bot isn't already there, then adds to the queue.
+        item, waits = await enqueue_track(
+            interaction.guild, channel, interaction.channel, link, None
+        )
+    except QueueFull:
+        await interaction.followup.send("the queue is full.")
+    except discord.opus.OpusNotLoaded:
+        await interaction.followup.send(
+            "discord voice could not send the audio; check the host console logs."
+        )
+    except discord.Forbidden:
+        await interaction.followup.send("i'm not allowed to join that channel.")
+    except Exception as e:
+        print("STIMME ERROR:", repr(e))
+        await interaction.followup.send(friendly_youtube_error(e))
+    else:
+        if waits:
+            await interaction.followup.send(f"ok i will sing {track_label(item)} next.")
+        else:
+            await interaction.followup.send("ok.")
+
+
+@bot.command()
+async def sync(ctx):
+    """+sync -> registers the slash commands in this server (owner only, run once)."""
+    if ctx.author.id != AXEL_ID or ctx.guild is None:
+        return
+
+    bot.tree.copy_global_to(guild=ctx.guild)
+    synced = await bot.tree.sync(guild=ctx.guild)
+    await ctx.reply(f"synced {len(synced)} commands here.")
+
+
+# ─── RUN ─────────────────────────────────────────────────
+bot.run(DISCORD_TOKEN)
