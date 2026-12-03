@@ -98,8 +98,8 @@ STAY_VC_IDS = [
 
 # NVIDIA Mistral Large 4 uses max_tokens. Reasoning is disabled for faster,
 # direct one-line Discord replies; NVIDIA accepts reasoning_effort="none".
-MAX_OUTPUT_TOKENS = 1024
-CHAT_REASONING_EFFORT = "none"
+MAX_OUTPUT_TOKENS = 256
+
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
@@ -744,15 +744,17 @@ async def chat_reply(
         "top_p": 0.95,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
-    if CHAT_REASONING_EFFORT:
-        payload["reasoning_effort"] = CHAT_REASONING_EFFORT
-
+    
     data = None
     last_error: Exception | None = None
 
     for attempt in range(4):
         try:
             data = await chat_generate(payload)
+            print("NVIDIA RAW RESPONSE:")
+            print(json.dumps(data, indent=2)[:5000])
+            print("EXTRACTED TEXT:", repr(extract_reply_text(data)))
+
             break
         except ChatError as e:
             last_error = e
