@@ -39,14 +39,14 @@ sys.setswitchinterval(0.001)
 
 # ─── CONFIG ──────────────────────────────────────────────
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
 
 # Primary Cloudflare credentials for image generation/editing.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 
 # Retain the previous Cloudflare chat credentials as a SECONDARY image account.
-# They are no longer used for chat; Groq handles all text/image understanding chat.
+# NVIDIA handles all text/image understanding chat; these remain image failover credentials.
 CLOUDFLARE_CHAT_ID = os.getenv("CLOUDFLARE_CHAT_ID")
 CLOUDFLARE_CHAT_API = os.getenv("CLOUDFLARE_CHAT_API")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
@@ -60,8 +60,8 @@ YTDLP_DEBUG = os.getenv("YTDLP_DEBUG") == "1"
 
 if not DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing")
-if not GROQ_API_KEY:
-    raise RuntimeError("GROQ_API_KEY is missing")
+if not NVIDIA_API_KEY:
+    raise RuntimeError("NVIDIA_API_KEY is missing")
 
 PRIMARY_IMAGE_ENABLED = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
 FALLBACK_IMAGE_ENABLED = bool(CLOUDFLARE_CHAT_ID and CLOUDFLARE_CHAT_API)
@@ -85,8 +85,9 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-CHAT_MODEL = "qwen/qwen3.8-27b"
-CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
+CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+print(f"Chat provider: NVIDIA NIM | model: {CHAT_MODEL}")
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
 # server, but the bot can be connected in several servers at once.
@@ -95,12 +96,10 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# Groq's Qwen 3.8 endpoint uses max_completion_tokens. Keep headroom for its
-# reasoning tokens while the system prompt keeps the visible reply short.
+# NVIDIA Mistral Large 4 uses max_tokens. Reasoning is disabled for faster,
+# direct one-line Discord replies; NVIDIA accepts reasoning_effort="none".
 MAX_OUTPUT_TOKENS = 1024
-
-# Qwen 3.8 supports low / medium / high reasoning effort on Groq.
-CHAT_REASONING_EFFORT = "low"
+CHAT_REASONING_EFFORT = "none"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
@@ -456,8 +455,7 @@ def sanitize_model_response(text: str) -> str:
 
 
 def extract_reply_text(data: dict) -> str:
-    """Pull the message text out of a chat completion. Handles the OpenAI-style
-    shape and Cloudflare's native {"result": {"response": ...}} shape."""
+    """Pull the assistant text out of an OpenAI-compatible chat completion."""
     choices = data.get("choices") or []
     if choices:
         message = (choices[0] or {}).get("message") or {}
@@ -476,17 +474,17 @@ def extract_reply_text(data: dict) -> str:
     return response.strip() if isinstance(response, str) else ""
 
 
-# ─── CHAT API (Groq) ─────────────────────────────────────
+# ─── CHAT API (NVIDIA NIM) ───────────────────────────────
 class ChatError(RuntimeError):
     def __init__(self, status: int, body: str):
-        super().__init__(f"Groq chat failed ({status}): {body[:500]}")
+        super().__init__(f"NVIDIA chat failed ({status}): {body[:500]}")
         self.status = status
         self.body = body
 
 
 async def chat_generate(payload: dict) -> dict:
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
         "Content-Type": "application/json",
     }
 
@@ -510,12 +508,12 @@ class MediaItem:
     mime: str | None = None
 
 
-# Images go to Groq Qwen 3.8 as base64 data URLs. The model accepts up to 3 images
-# per request. With Pillow they are shrunk to a JPEG first (GIFs/stickers use first frame).
+# Images go to NVIDIA Mistral Large 4 as base64 data URLs. The hosted model accepts
+# up to 8 images per request. With Pillow they are shrunk to JPEG first (GIFs/stickers use first frame).
 # Videos and Lottie stickers can't be sent, they are reported to the model as unseen.
 RAW_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 RAW_IMAGE_LIMIT = 4 * 1024 * 1024
-MAX_MEDIA_ITEMS = 3
+MAX_MEDIA_ITEMS = 8
 MAX_MEDIA_BYTES = 15 * 1024 * 1024
 CHAT_IMAGE_SIDE = 1024
 
@@ -744,7 +742,7 @@ async def chat_reply(
         "messages": messages,
         "temperature": 0.85,
         "top_p": 0.95,
-        "max_completion_tokens": MAX_OUTPUT_TOKENS,
+        "max_tokens": MAX_OUTPUT_TOKENS,
     }
     if CHAT_REASONING_EFFORT:
         payload["reasoning_effort"] = CHAT_REASONING_EFFORT
@@ -759,9 +757,10 @@ async def chat_reply(
         except ChatError as e:
             last_error = e
 
-            # The model may not accept reasoning_effort, send the request without it.
-            if e.status == 400 and "reasoning_effort" in payload:
-                print("Chat API 400 with reasoning_effort, retrying without it.")
+            # Keep reasoning disabled for low-latency chat. If the endpoint rejects this
+            # optional field, retry once without it.
+            if e.status == 400 and payload.get("reasoning_effort") == "none":
+                print("NVIDIA API 400 with reasoning_effort=none; retrying without it.")
                 payload.pop("reasoning_effort")
                 continue
 
@@ -1565,7 +1564,7 @@ async def on_message(message: discord.Message):
     if user_id != AXEL_ID and is_music_request(content):
         extra_instruction = MUSIC_REFUSAL_NOTE
 
-    # 💬 CHAT (Groq Qwen 3.8: text, images, GIFs and stickers)
+    # 💬 CHAT (NVIDIA Mistral Large 4: text, images, GIFs and stickers)
     try:
         async with message.channel.typing():
             reply = await chat_reply(
@@ -1575,7 +1574,7 @@ async def on_message(message: discord.Message):
     except ChatError as e:
         print("CHAT ERROR:", repr(e))
         await message.reply(
-            "groq is rate-limited rn, try again shortly 💔"
+            "nvidia chat is rate-limited rn, try again shortly 💔"
             if e.status == 429 else "brain lag."
         )
     except Exception as e:
