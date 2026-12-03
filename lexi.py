@@ -753,7 +753,7 @@ async def chat_reply(
             data = await chat_generate(payload)
             if DEBUG_RAW:
                 choice = (data.get("choices") or [{}])[0]
-                 message = choice.get("message") or {}
+                message = choice.get("message") or {}
                 print("NVIDIA finish reason:", choice.get("finish_reason"))
                 print("NVIDIA content:", repr(message.get("content")))
                 print("NVIDIA usage:", data.get("usage"))
