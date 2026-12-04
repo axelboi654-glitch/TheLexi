@@ -90,7 +90,7 @@ BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
 # Keep chat pinned to the requested NVIDIA Nemotron 3 Ultra model.
-CHAT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+CHAT_MODEL = "minimaxai/minimax-m3.1-flash"
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
