@@ -89,8 +89,8 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-# Keep chat on the requested model. NVIDIA documents reasoning_effort="none" as
-# the direct-answer mode for this endpoint, so no reasoning probe or fallback is needed.
+# Keep chat on the requested model. NVIDIA documents that omitting reasoning_effort
+# selects direct-answer mode for this endpoint, so no reasoning probe/fallback is needed.
 CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
@@ -941,14 +941,15 @@ def strip_inline_media(payload: dict) -> bool:
 
 
 def reasoning_strategies() -> list[ChatStrategy]:
-    """Use Mistral Large 4's documented direct-answer mode with no probe/fallback."""
-    return [ChatStrategy("reasoning_effort=none", "none", False)]
+    """Use the endpoint's direct-answer default without sending the optional field."""
+    return [ChatStrategy("direct answer (reasoning_effort omitted)", None, False)]
 
 
 def apply_strategy(payload: dict, strategy: ChatStrategy) -> dict:
-    """Add Mistral's direct-answer setting without mutating the base request."""
+    """Build a request without optional reasoning fields that this endpoint rejects."""
     request = dict(payload)
-    request["reasoning_effort"] = strategy.effort
+    if strategy.effort is not None:
+        request["reasoning_effort"] = strategy.effort
     return request
 
 
