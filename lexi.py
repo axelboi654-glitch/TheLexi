@@ -89,15 +89,9 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-# NVIDIA API catalog (OpenAI-compatible). Set NVIDIA_CHAT_MODEL in your environment to
-# use a different model from build.nvidia.com without editing the code.
-#
-# Mistral Large 4 always reasons before it answers, and reasoning tokens are generated
-# at the same slow speed as the reply. The fix is to make it reason as little as the
-# endpoint allows. NVIDIA's docs say the field accepts "none"/"high", but the endpoint
-# rejects "none" with HTTP 400 and the vendor card says "low"/"medium"/"high", so the
-# accepted value is probed once at runtime (see CHAT_REASONING_PROBE below).
-CHAT_MODEL = os.getenv("NVIDIA_CHAT_MODEL", "mistralai/mistral-large-4-1t-a52b")
+# Keep chat on the requested model. NVIDIA documents reasoning_effort="none" as
+# the direct-answer mode for this endpoint, so no reasoning probe or fallback is needed.
+CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
@@ -107,22 +101,9 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# One Discord line needs well under 100 tokens. The reasoning channel counts against
-# this budget too, so it has to be big enough for the shortest reasoning the endpoint
-# allows plus the reply. 768 is a safe cap; the model stops on its own once it is done.
-MAX_OUTPUT_TOKENS = int(os.getenv("NVIDIA_MAX_TOKENS", "768"))
-
-# Reasoning is the whole reason this model is slow, so we ask for the cheapest level
-# and let the code find which value this deployment actually accepts. The vendor card
-# says low/medium/high, and the endpoint rejected "none" with HTTP 400 in the logs, so
-# "low" is tried first. Set NVIDIA_REASONING_EFFORT to force one value and skip the probe.
-CHAT_REASONING_EFFORT = os.getenv("NVIDIA_REASONING_EFFORT", "").strip().lower() or None
-CHAT_REASONING_PROBE: tuple[str, ...] = ("low", "medium", "high", "none")
-
-# Filled in after the first successful request: the value this endpoint accepted,
-# or None meaning the field must be left out entirely.
-_reasoning_effort_probed = False
-_reasoning_effort_choice: str | None = None
+# Replies are limited to one short Discord line.
+MAX_OUTPUT_TOKENS = 128
+CHAT_REASONING_EFFORT = "none"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
@@ -131,7 +112,7 @@ DISCORD_MAX_LEN = 2000
 print(
     f"Chat provider: NVIDIA NIM | model: {CHAT_MODEL} | "
     f"max_tokens={MAX_OUTPUT_TOKENS} | "
-    f"reasoning={CHAT_REASONING_EFFORT or 'probe:' + '/'.join(CHAT_REASONING_PROBE)}"
+    f"reasoning={CHAT_REASONING_EFFORT or 'auto: prefill (skip thinking)'}"
 )
 
 
@@ -410,7 +391,7 @@ Limits:
 
 OUTPUT FORMAT:
 - NEVER write more than 1 single line.
-- Do not think step by step or write out your reasoning. Pick the reply and output it immediately.
+- Your thinking is already complete. Do not open a new thinking block or write out your reasoning. Pick the reply and output it immediately.
 - Reply with only the message text itself, exactly as you would type it in Discord.
 - Nothing before the message and nothing after it. No explanations, no notes, no labels.
 
@@ -443,6 +424,15 @@ def sanitize_model_response(text: str) -> str:
     # 2. Closing tag with no opening tag: everything before it was reasoning.
     parts = re.split(rf"</{_THINK_TAG}>", cleaned, flags=re.IGNORECASE)
     cleaned = parts[-1]
+
+    # 2b. Mistral's [THINK]...[/THINK] control tags, in case a prefill leaks.
+    cleaned = re.sub(
+        r"\[THINK\].*?\[/THINK\]", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
+    cleaned = re.split(r"\[/THINK\]", cleaned, flags=re.IGNORECASE)[-1]
+    cleaned = re.sub(
+        r"\[THINK\].*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+    )
 
     # 3. Opening tag that never closed (output got cut off mid-thought):
     #    drop the tag and everything after it.
@@ -530,13 +520,13 @@ def extract_finish_reason(data: dict) -> str | None:
 # is still thinking. With streaming the connection opens immediately and only a long
 # gap between chunks counts as a timeout.
 #
-# These are deliberately tight. The model can still take ~45s when the endpoint is
-# busy, so 70s lets a slow-but-successful reply finish without leaving the user
-# waiting for minutes. A timeout is not retried: retrying just puts another request
-# in the queue behind the one that already timed out.
-CHAT_CONNECT_TIMEOUT = 10   # seconds to open the connection
-CHAT_CHUNK_TIMEOUT = 45     # max seconds to wait for the first/next streamed chunk
-CHAT_TOTAL_TIMEOUT = 70     # hard cap for one streamed response
+# These are deliberately tight. A reply that has not finished in 50s is not going to
+# feel fast, so fail with "brain lag" instead of leaving the user waiting for minutes.
+# A timeout is not retried: retrying just puts another request in the queue behind the
+# one that already timed out.
+CHAT_CONNECT_TIMEOUT = 8    # seconds to open the connection
+CHAT_CHUNK_TIMEOUT = 12     # max seconds to wait for the first/next streamed chunk
+CHAT_TOTAL_TIMEOUT = 25     # hard cap for one streamed response
 
 # One connection pool for the whole process. A new ClientSession per reply would pay
 # for a fresh TLS handshake every time, which is pure added latency.
@@ -568,6 +558,18 @@ class ChatError(RuntimeError):
         return self.status == 402
 
 
+class ReasoningStarted(RuntimeError):
+    """Raised when a strategy that was supposed to answer directly starts reasoning."""
+
+
+@dataclass(frozen=True)
+class ChatStrategy:
+    """The single supported Mistral Large 4 response configuration."""
+
+    label: str
+    effort: str | None = None
+    allow_reasoning: bool = False
+
 def _streamed_completion(last_chunk: dict, content: str, reasoning: str, finish_reason: str | None) -> dict:
     message: dict = {"role": "assistant", "content": content}
     if reasoning:
@@ -584,9 +586,16 @@ def _streamed_completion(last_chunk: dict, content: str, reasoning: str, finish_
     }
 
 
-async def chat_generate(payload: dict) -> dict:
+async def chat_generate(
+    payload: dict,
+    *,
+    allow_reasoning: bool = True,
+    total_timeout: float | None = None,
+    label: str = "",
+) -> dict:
     started = time.monotonic()
     first_token_at: float | None = None
+    timeout_total = total_timeout or CHAT_TOTAL_TIMEOUT
 
     headers = {
         "Authorization": f"Bearer {NVIDIA_API_KEY}",
@@ -604,9 +613,9 @@ async def chat_generate(payload: dict) -> dict:
             json=request,
             headers=headers,
             timeout=aiohttp.ClientTimeout(
-                total=CHAT_TOTAL_TIMEOUT,
+                total=timeout_total,
                 connect=CHAT_CONNECT_TIMEOUT,
-                sock_read=CHAT_CHUNK_TIMEOUT,
+                sock_read=min(CHAT_CHUNK_TIMEOUT, timeout_total),
             ),
         ) as response:
             if response.status >= 400:
@@ -620,9 +629,13 @@ async def chat_generate(payload: dict) -> dict:
             if "text/event-stream" not in content_type:
                 data = await response.json(content_type=None)
                 if isinstance(data, dict):
+                    if not allow_reasoning:
+                        message = ((data.get("choices") or [{}])[0].get("message") or {})
+                        if message.get("reasoning_content") and not message.get("content"):
+                            raise ReasoningStarted()
                     print(
-                        f"CHAT OK model={CHAT_MODEL} total={time.monotonic() - started:.1f}s "
-                        "(non-streaming response)"
+                        f"CHAT OK strategy={label or 'default'} model={CHAT_MODEL} "
+                        f"total={time.monotonic() - started:.1f}s (non-streaming response)"
                     )
                     return data
                 raise RuntimeError("NVIDIA chat returned an unexpected response")
@@ -631,6 +644,7 @@ async def chat_generate(payload: dict) -> dict:
             reasoning_parts: list[str] = []
             finish_reason: str | None = None
             last_chunk: dict = {}
+            last_progress_at = started
 
             async for raw_line in response.content:
                 line = raw_line.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
@@ -665,17 +679,46 @@ async def chat_generate(payload: dict) -> dict:
                     content_parts.append(delta["content"])
                     if first_token_at is None:
                         first_token_at = time.monotonic()
+                        print(
+                            f"CHAT FIRST content strategy={label or 'default'} "
+                            f"at {first_token_at - started:.1f}s"
+                        )
                 if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"]:
+                    # This strategy was meant to answer immediately. The moment the
+                    # model starts thinking, drop the request and try the next one
+                    # instead of waiting a minute for a reply that may never come.
+                    if not allow_reasoning:
+                        response.close()
+                        print(
+                            f"CHAT ABORT strategy={label or '?'} reasoning started "
+                            f"after {time.monotonic() - started:.1f}s, trying next"
+                        )
+                        raise ReasoningStarted()
                     reasoning_parts.append(delta["reasoning_content"])
                     if first_token_at is None:
                         first_token_at = time.monotonic()
+                        print(
+                            f"CHAT FIRST reasoning strategy={label or 'default'} "
+                            f"at {first_token_at - started:.1f}s"
+                        )
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
+
+                now = time.monotonic()
+                if now - last_progress_at >= 5:
+                    print(
+                        f"CHAT PROGRESS strategy={label or 'default'} "
+                        f"elapsed={now - started:.1f}s "
+                        f"content_chars={sum(len(p) for p in content_parts)} "
+                        f"reasoning_chars={sum(len(p) for p in reasoning_parts)}"
+                    )
+                    last_progress_at = now
 
             total = time.monotonic() - started
             ttft = (first_token_at - started) if first_token_at else total
             print(
-                f"CHAT OK model={CHAT_MODEL} ttft={ttft:.1f}s total={total:.1f}s "
+                f"CHAT OK strategy={label or 'default'} model={CHAT_MODEL} "
+                f"ttft={ttft:.1f}s total={total:.1f}s "
                 f"chars={len(''.join(content_parts))} reasoning_chars={len(''.join(reasoning_parts))} "
                 f"finish={finish_reason}"
             )
@@ -875,75 +918,79 @@ def with_reply_context(content: str, reply_context: str | None) -> str:
     return f'[replying to your earlier message: "{reply_context}"]\n{content}'
 
 
-def reasoning_efforts_to_try() -> list[str | None]:
-    """Cheapest reasoning level first. The first successful one is cached, so the
-    probe only happens once per process (not on every message)."""
-    if CHAT_REASONING_EFFORT:
-        return [CHAT_REASONING_EFFORT]
-    if _reasoning_effort_probed:
-        return [_reasoning_effort_choice]
-    # Only Mistral Large 4 reasons here. Other models reject the field.
-    if "mistral-large-4" in CHAT_MODEL:
-        return [*CHAT_REASONING_PROBE, None]
-    return [None]
+def strip_inline_media(payload: dict) -> bool:
+    """Remove image parts from the request. Returns True if anything was removed."""
+    # Walk backwards: with a prefill the last message is the assistant's, not the
+    # user's, so the images are no longer necessarily in the final message.
+    for message in reversed(payload["messages"]):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+
+        texts = [p["text"] for p in content if p.get("type") == "text"]
+        kept = [p for p in content if p.get("type") != "image_url"]
+        if len(kept) == len(content):
+            continue
+
+        message["content"] = (
+            "\n".join(texts) + "\n[media was attached, but you can't view it]"
+        )
+        return True
+    return False
 
 
-def looks_like_reasoning_error(error: ChatError) -> bool:
-    body = (error.body or "").lower()
-    return "reasoning" in body or "effort" in body
+def reasoning_strategies() -> list[ChatStrategy]:
+    """Use Mistral Large 4's documented direct-answer mode with no probe/fallback."""
+    return [ChatStrategy("reasoning_effort=none", "none", None, False)]
 
 
-async def chat_with_effort(payload: dict, effort: str | None) -> dict:
-    """One attempt at the given reasoning level, with the two cheap fallbacks:
-    drop images the model refuses, and retry a transient server error once."""
-    if effort:
-        payload["reasoning_effort"] = effort
-    else:
-        payload.pop("reasoning_effort", None)
+def apply_strategy(payload: dict, strategy: ChatStrategy) -> dict:
+    """Add Mistral's direct-answer setting without mutating the base request."""
+    request = dict(payload)
+    request["reasoning_effort"] = strategy.effort
+    return request
+
+
+async def chat_try_strategy(payload: dict, strategy: ChatStrategy) -> dict:
+    """Run one strategy, with the two cheap fallbacks: drop images the model refuses,
+    and retry a transient server error once."""
+    request = apply_strategy(payload, strategy)
+    timeout = CHAT_TOTAL_TIMEOUT
 
     try:
-        return await chat_generate(payload)
+        return await chat_generate(
+            request,
+            allow_reasoning=strategy.allow_reasoning,
+            total_timeout=timeout,
+            label=strategy.label,
+        )
     except ChatError as e:
         if e.out_of_credits:
             raise
 
-        # A bad reasoning value is answered with a fast 400 (no generation), so let
-        # the caller try the next level. During the initial probe any 400 counts,
-        # because the reasoning field is the only thing that changed.
-        if effort is not None and e.status in (400, 422) and (
-            looks_like_reasoning_error(e) or not _reasoning_effort_probed
-        ):
-            raise
-
         # The model may not accept the images (or they were too big).
-        if e.status in (400, 413, 422) and strip_inline_media(payload):
+        if e.status in (400, 413, 422) and strip_inline_media(request):
             print(f"Chat API {e.status} with images, retrying without them.")
-            return await chat_generate(payload)
+            return await chat_generate(
+                request,
+                allow_reasoning=strategy.allow_reasoning,
+                total_timeout=timeout,
+                label=strategy.label,
+            )
 
         # Temporary server errors: one short retry.
-        if e.status in (408, 429, 500, 502, 503, 504):
-            wait = 5.0 if e.status == 429 else 1.5
+        if e.status in (408, 500, 502, 503, 504):
+            wait = 1.0
             print(f"Chat API {e.status}, retrying in {wait:.0f}s...")
             await asyncio.sleep(wait)
-            return await chat_generate(payload)
+            return await chat_generate(
+                request,
+                allow_reasoning=strategy.allow_reasoning,
+                total_timeout=timeout,
+                label=strategy.label,
+            )
 
         raise
-
-
-def strip_inline_media(payload: dict) -> bool:
-    """Remove image parts from the request. Returns True if anything was removed."""
-    last = payload["messages"][-1]
-    content = last.get("content")
-    if not isinstance(content, list):
-        return False
-
-    texts = [p["text"] for p in content if p.get("type") == "text"]
-    kept = [p for p in content if p.get("type") != "image_url"]
-    if len(kept) == len(content):
-        return False
-
-    last["content"] = "\n".join(texts) + "\n[media was attached, but you can't view it]"
-    return True
 
 
 # ─── CHAT (text + media) ─────────────────────────────────
@@ -992,34 +1039,27 @@ async def chat_reply(
     data = None
     last_error: Exception | None = None
 
-    global _reasoning_effort_probed, _reasoning_effort_choice
-
-    # Try the cheapest reasoning level first. A rejected value costs one fast 400,
-    # then the next one is tried; the winner is cached for every later message.
-    for effort in reasoning_efforts_to_try():
+    strategies = reasoning_strategies()
+    # Use the single documented no-reasoning request for every chat message.
+    for strategy in strategies:
         try:
-            data = await chat_with_effort(payload, effort)
+            data = await chat_try_strategy(payload, strategy)
+        except ReasoningStarted:
+            continue
         except ChatError as e:
             last_error = e
             if e.out_of_credits:
                 raise
-            if effort is not None and e.status in (400, 422) and (
-                looks_like_reasoning_error(e) or not _reasoning_effort_probed
-            ):
-                print(f"reasoning_effort={effort} rejected ({e.status}), trying next")
+            # Keep the existing media compatibility retry for request validation errors.
+            if e.status in (400, 404, 405, 422):
+                print(f"CHAT strategy {strategy.label} rejected ({e.status}), trying next")
                 continue
             raise
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-            # Do not retry timeouts: the user already waited long enough, and a second
-            # request just queues behind the one that timed out.
             last_error = e
             raise
         else:
-            if not CHAT_REASONING_EFFORT:
-                if not _reasoning_effort_probed:
-                    print(f"reasoning_effort={effort or 'omitted'} accepted")
-                _reasoning_effort_probed = True
-                _reasoning_effort_choice = effort
+            print(f"CHAT strategy accepted: {strategy.label}")
             break
 
     if data is None:
