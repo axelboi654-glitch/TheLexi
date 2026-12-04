@@ -39,6 +39,9 @@ sys.setswitchinterval(0.001)
 
 # ─── CONFIG ──────────────────────────────────────────────
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+
+# NVIDIA API key for the chat model (create one at build.nvidia.com, it starts with
+# "nvapi-"). It handles all text and image-understanding chat.
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
 
 # Primary Cloudflare credentials for image generation/editing.
@@ -46,7 +49,7 @@ CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 
 # Retain the previous Cloudflare chat credentials as a SECONDARY image account.
-# NVIDIA handles all text/image understanding chat; these remain image failover credentials.
+# They are no longer used for chat; NVIDIA handles all text/image understanding chat.
 CLOUDFLARE_CHAT_ID = os.getenv("CLOUDFLARE_CHAT_ID")
 CLOUDFLARE_CHAT_API = os.getenv("CLOUDFLARE_CHAT_API")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
@@ -85,9 +88,10 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
+# NVIDIA API catalog (OpenAI-compatible). Set NVIDIA_CHAT_MODEL in your environment to
+# use a different model from build.nvidia.com without editing the code.
+CHAT_MODEL = os.getenv("NVIDIA_CHAT_MODEL", "mistralai/mistral-large-4-1t-a52b")
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-print(f"Chat provider: NVIDIA NIM | model: {CHAT_MODEL}")
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
 # server, but the bot can be connected in several servers at once.
@@ -96,10 +100,15 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# NVIDIA Mistral Large 4 uses max_tokens. Reasoning is disabled for faster,
-# direct one-line Discord replies; NVIDIA accepts reasoning_effort="none".
-MAX_OUTPUT_TOKENS = 8192
+# NVIDIA's endpoint takes max_tokens, which counts reasoning tokens as well as the
+# visible reply. With reasoning off (see below) 1024 is plenty for a one-line reply.
+# Raise it a lot (4096+) if you switch CHAT_REASONING_EFFORT to "high".
+MAX_OUTPUT_TOKENS = 1024
 
+# Mistral Large 4 on NVIDIA accepts "none" (answers straight away, fast and cheap) or
+# "high" (reasons first, slower). Set to None to not send the option (it then behaves
+# like "none").
+CHAT_REASONING_EFFORT = "none"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
@@ -455,7 +464,10 @@ def sanitize_model_response(text: str) -> str:
 
 
 def extract_reply_text(data: dict) -> str:
-    """Pull the assistant text out of an OpenAI-compatible chat completion."""
+    """Pull the message text out of an OpenAI-style chat completion. The content can be
+    null (for example when the token limit ran out while the model was still reasoning),
+    which comes back as an empty string. The model's separate reasoning_content is never
+    used."""
     choices = data.get("choices") or []
     if choices:
         message = (choices[0] or {}).get("message") or {}
@@ -474,18 +486,24 @@ def extract_reply_text(data: dict) -> str:
     return response.strip() if isinstance(response, str) else ""
 
 
-# ─── CHAT API (NVIDIA NIM) ───────────────────────────────
+# ─── CHAT API (NVIDIA) ───────────────────────────────────
 class ChatError(RuntimeError):
     def __init__(self, status: int, body: str):
         super().__init__(f"NVIDIA chat failed ({status}): {body[:500]}")
         self.status = status
         self.body = body
 
+    @property
+    def out_of_credits(self) -> bool:
+        # NVIDIA answers 402 when the account has no API credits left.
+        return self.status == 402
+
 
 async def chat_generate(payload: dict) -> dict:
     headers = {
         "Authorization": f"Bearer {NVIDIA_API_KEY}",
         "Content-Type": "application/json",
+        "Accept": "application/json",
     }
 
     async with aiohttp.ClientSession() as session:
@@ -508,12 +526,14 @@ class MediaItem:
     mime: str | None = None
 
 
-# Images go to NVIDIA Mistral Large 4 as base64 data URLs. The hosted model accepts
-# up to 8 images per request. With Pillow they are shrunk to JPEG first (GIFs/stickers use first frame).
+# Images go to the chat model as base64 data URLs. NVIDIA's Mistral Large 4 takes up to
+# eight images per request; at most MAX_MEDIA_ITEMS are sent. With Pillow they are shrunk
+# to a JPEG first (GIFs/stickers use first frame). Without Pillow only PNG / JPEG / WebP
+# go through, as they are.
 # Videos and Lottie stickers can't be sent, they are reported to the model as unseen.
 RAW_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 RAW_IMAGE_LIMIT = 4 * 1024 * 1024
-MAX_MEDIA_ITEMS = 8
+MAX_MEDIA_ITEMS = 4
 MAX_MEDIA_BYTES = 15 * 1024 * 1024
 CHAT_IMAGE_SIDE = 1024
 
@@ -737,40 +757,38 @@ async def chat_reply(
     else:
         messages.append({"role": "user", "content": user_text})
 
+    # NVIDIA advises changing temperature OR top_p, not both, so only temperature is sent.
     payload = {
         "model": CHAT_MODEL,
         "messages": messages,
         "temperature": 0.85,
-        "top_p": 0.95,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
-    
+    if CHAT_REASONING_EFFORT:
+        payload["reasoning_effort"] = CHAT_REASONING_EFFORT
+
     data = None
     last_error: Exception | None = None
 
     for attempt in range(4):
         try:
             data = await chat_generate(payload)
-            if DEBUG_RAW:
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-                print("NVIDIA finish reason:", choice.get("finish_reason"))
-                print("NVIDIA content:", repr(message.get("content")))
-                print("NVIDIA usage:", data.get("usage"))
-    
             break
         except ChatError as e:
             last_error = e
 
-            # Keep reasoning disabled for low-latency chat. If the endpoint rejects this
-            # optional field, retry once without it.
-            if e.status == 400 and payload.get("reasoning_effort") == "none":
-                print("NVIDIA API 400 with reasoning_effort=none; retrying without it.")
+            # No API credits left: retrying can't help.
+            if e.out_of_credits:
+                raise
+
+            # The model may not accept reasoning_effort, send the request without it.
+            if e.status in (400, 422) and "reasoning_effort" in payload:
+                print(f"Chat API {e.status} with reasoning_effort, retrying without it.")
                 payload.pop("reasoning_effort")
                 continue
 
             # The model may not accept the images (or they were too big).
-            if e.status in (400, 413) and strip_inline_media(payload):
+            if e.status in (400, 413, 422) and strip_inline_media(payload):
                 print(f"Chat API {e.status} with images, retrying without them.")
                 continue
 
@@ -1578,10 +1596,13 @@ async def on_message(message: discord.Message):
         await message.reply(reply)
     except ChatError as e:
         print("CHAT ERROR:", repr(e))
-        await message.reply(
-            "nvidia chat is rate-limited rn, try again shortly 💔"
-            if e.status == 429 else "brain lag."
-        )
+        if e.out_of_credits:
+            reply_text = "out of brain power for today 💔"
+        elif e.status == 429:
+            reply_text = "nvidia is rate-limited rn, try again shortly 💔"
+        else:
+            reply_text = "brain lag."
+        await message.reply(reply_text)
     except Exception as e:
         # repr() so empty-message errors (like timeouts) still show their type.
         print("CHAT ERROR:", repr(e))
