@@ -43,7 +43,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # NVIDIA API key for the chat model (create one at build.nvidia.com, it starts with
 # "nvapi-"). It handles all text and image-understanding chat.
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+NVIDIA_API_KEY = os.getenv("UNIFIED_API_KEY")
 
 # Primary Cloudflare credentials for image generation/editing.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
@@ -90,8 +90,8 @@ BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
 # Keep chat pinned to the requested NVIDIA Nemotron 3 Ultra model.
-CHAT_MODEL = "minimaxai/minimax-m3.1-flash"
-CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+CHAT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+CHAT_URL = "http://127.0.0.1:31415/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
 # server, but the bot can be connected in several servers at once.
