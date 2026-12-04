@@ -89,8 +89,8 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-# Keep chat pinned to the requested Mistral Large 4 model.
-CHAT_MODEL = "thinkingmachines/inkling-2-small"
+# Keep chat pinned to the requested NVIDIA Nemotron 3 Ultra model.
+CHAT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
@@ -100,9 +100,10 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# Replies are limited to one short Discord line.
-MAX_OUTPUT_TOKENS = 192
-CHAT_REASONING_EFFORT = "low"
+# The output budget includes both reasoning and the final reply; high reasoning needs
+# room to finish its trace before the short Discord answer.
+MAX_OUTPUT_TOKENS = 2048
+CHAT_REASONING_EFFORT = "high"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
@@ -424,7 +425,7 @@ def sanitize_model_response(text: str) -> str:
     parts = re.split(rf"</{_THINK_TAG}>", cleaned, flags=re.IGNORECASE)
     cleaned = parts[-1]
 
-    # 2b. Mistral's [THINK]...[/THINK] control tags, in case a prefill leaks.
+    # 2b. Some model templates leak [THINK]...[/THINK] control tags.
     cleaned = re.sub(
         r"\[THINK\].*?\[/THINK\]", "", cleaned, flags=re.IGNORECASE | re.DOTALL
     )
@@ -548,7 +549,7 @@ class ChatError(RuntimeError):
 
 @dataclass(frozen=True)
 class ChatStrategy:
-    """The single Mistral Large 4 request configuration."""
+    """The single NVIDIA Nemotron 3 Ultra request configuration."""
 
     label: str
     effort: str | None = None
@@ -714,11 +715,8 @@ class MediaItem:
     mime: str | None = None
 
 
-# Images go to the chat model as base64 data URLs. Mistral Large 4 takes up to
-# eight images per request; at most MAX_MEDIA_ITEMS are sent. With Pillow they are shrunk
-# to a JPEG first (GIFs/stickers use first frame). Without Pillow only PNG / JPEG / WebP
-# go through, as they are.
-# Videos and Lottie stickers can't be sent, they are reported to the model as unseen.
+# Legacy image-to-data-URL helpers. Nemotron 3 Ultra chat is text-only, so chat requests
+# report attached media as unseen and skip these downloads.
 RAW_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 RAW_IMAGE_LIMIT = 4 * 1024 * 1024
 MAX_MEDIA_ITEMS = 4
@@ -911,7 +909,7 @@ def strip_inline_media(payload: dict) -> bool:
 
 
 def reasoning_strategies() -> list[ChatStrategy]:
-    """Use one Mistral Large 4 request at the configured reasoning effort."""
+    """Use one Nemotron 3 Ultra request at the configured reasoning effort."""
     return [ChatStrategy(f"reasoning_effort={CHAT_REASONING_EFFORT}", None)]
 
 
@@ -981,7 +979,9 @@ async def chat_reply(
         system_prompt += f"\n\n{extra_instruction}"
     history_turns = get_history_window(user_id)
 
-    media_parts, unseen = await build_media_parts(media) if media else ([], [])
+    # Nemotron 3 Ultra accepts text input only; avoid downloading images that cannot
+    # be sent to this model and tell it which attachments were present.
+    media_parts, unseen = [], [item.kind for item in media]
 
     user_text = with_reply_context(content, reply_context)
     if unseen:
@@ -1017,7 +1017,7 @@ async def chat_reply(
     if CHAT_REASONING_EFFORT and CHAT_REASONING_EFFORT != "none":
         payload["reasoning_effort"] = CHAT_REASONING_EFFORT
 
-    # Use one Mistral Large 4 request and keep reasoning separate from the reply.
+    # Use one Nemotron 3 Ultra request and keep reasoning separate from the reply.
     for strategy in strategies:
         try:
             data = await chat_try_strategy(payload, strategy, on_content=on_content)
@@ -1841,7 +1841,7 @@ async def on_message(message: discord.Message):
         now = time.monotonic()
         if partial_message is None:
             # Wait for a readable fragment before posting, then keep it current
-            # while Mistral finishes the line.
+            # while Nemotron finishes the line.
             if len(visible) < 12:
                 return
             try:
