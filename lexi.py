@@ -5,7 +5,6 @@ import time
 import json
 import base64
 import asyncio
-import contextlib
 import random
 import shlex
 import shutil
@@ -89,9 +88,9 @@ AXEL_ID = 767710430176084009
 BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
-# Keep chat on the requested model. NVIDIA documents that omitting reasoning_effort
-# selects direct-answer mode for this endpoint, so no reasoning probe/fallback is needed.
-CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
+# NVIDIA API catalog (OpenAI-compatible). Set NVIDIA_CHAT_MODEL in your environment to
+# use a different model from build.nvidia.com without editing the code.
+CHAT_MODEL = os.getenv("NVIDIA_CHAT_MODEL", "mistralai/mistral-large-4-1t-a52b")
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
@@ -101,19 +100,19 @@ STAY_VC_IDS = [
     1566396586303426600,  # second server
 ]
 
-# Replies are limited to one short Discord line.
-MAX_OUTPUT_TOKENS = 128
-CHAT_REASONING_EFFORT = "none"
+# NVIDIA's endpoint takes max_tokens, which counts reasoning tokens as well as the
+# visible reply. With reasoning off (see below) 1024 is plenty for a one-line reply.
+# Raise it a lot (4096+) if you switch CHAT_REASONING_EFFORT to "high".
+MAX_OUTPUT_TOKENS = 1024
+
+# Mistral Large 4 on NVIDIA accepts "none" (answers straight away, fast and cheap) or
+# "high" (reasons first, slower). Set to None to not send the option (it then behaves
+# like "none").
+CHAT_REASONING_EFFORT = "low"
 
 MAX_MEMORY = 50
 HISTORY_WINDOW = 6
 DISCORD_MAX_LEN = 2000
-
-print(
-    f"Chat provider: NVIDIA NIM | model: {CHAT_MODEL} | "
-    f"max_tokens={MAX_OUTPUT_TOKENS} | "
-    f"reasoning={CHAT_REASONING_EFFORT or 'auto: prefill (skip thinking)'}"
-)
 
 
 # ─── NSFW FILTER ─────────────────────────────────────────
@@ -391,7 +390,6 @@ Limits:
 
 OUTPUT FORMAT:
 - NEVER write more than 1 single line.
-- Your thinking is already complete. Do not open a new thinking block or write out your reasoning. Pick the reply and output it immediately.
 - Reply with only the message text itself, exactly as you would type it in Discord.
 - Nothing before the message and nothing after it. No explanations, no notes, no labels.
 
@@ -416,7 +414,7 @@ _THINK_TAG = r"(?:think|thinking|thought|reasoning)"
 def sanitize_model_response(text: str) -> str:
     cleaned = text or ""
 
-    # 1. Complete  thinking...</think> style blocks.
+    # 1. Complete <think>...</think> style blocks.
     cleaned = re.sub(
         rf"<({_THINK_TAG})>.*?</\1>", "", cleaned, flags=re.IGNORECASE | re.DOTALL
     )
@@ -424,15 +422,6 @@ def sanitize_model_response(text: str) -> str:
     # 2. Closing tag with no opening tag: everything before it was reasoning.
     parts = re.split(rf"</{_THINK_TAG}>", cleaned, flags=re.IGNORECASE)
     cleaned = parts[-1]
-
-    # 2b. Mistral's [THINK]...[/THINK] control tags, in case a prefill leaks.
-    cleaned = re.sub(
-        r"\[THINK\].*?\[/THINK\]", "", cleaned, flags=re.IGNORECASE | re.DOTALL
-    )
-    cleaned = re.split(r"\[/THINK\]", cleaned, flags=re.IGNORECASE)[-1]
-    cleaned = re.sub(
-        r"\[THINK\].*$", "", cleaned, flags=re.IGNORECASE | re.DOTALL
-    )
 
     # 3. Opening tag that never closed (output got cut off mid-thought):
     #    drop the tag and everything after it.
@@ -470,14 +459,6 @@ def sanitize_model_response(text: str) -> str:
         r"^\s*(?:lexi|assistant|model)\s*:\s*", "", cleaned, flags=re.IGNORECASE
     )
 
-    # Some chat templates (Gemma, Qwen, etc.) leak their control tokens into the text.
-    cleaned = re.sub(
-        r"</?(?:start_of_turn|end_of_turn|bos|eos|im_start|im_end)>",
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 
@@ -505,47 +486,7 @@ def extract_reply_text(data: dict) -> str:
     return response.strip() if isinstance(response, str) else ""
 
 
-def extract_finish_reason(data: dict) -> str | None:
-    choices = data.get("choices") or []
-    if not choices:
-        return None
-    reason = (choices[0] or {}).get("finish_reason")
-    return reason if isinstance(reason, str) else None
-
-
 # ─── CHAT API (NVIDIA) ───────────────────────────────────
-# NVIDIA streams the answer as Server-Sent Events. That matters on slow model
-# responses: a non-streaming request has to finish generating the whole reply before
-# the first byte arrives, so a total timeout can kill healthy requests while the model
-# is still thinking. With streaming the connection opens immediately and only a long
-# gap between chunks counts as a timeout.
-#
-# These are deliberately tight. A reply that has not finished in 50s is not going to
-# feel fast, so fail with "brain lag" instead of leaving the user waiting for minutes.
-# A timeout is not retried: retrying just puts another request in the queue behind the
-# one that already timed out.
-CHAT_CONNECT_TIMEOUT = 8    # seconds to open the connection
-CHAT_CHUNK_TIMEOUT = 12     # max seconds to wait for the first/next streamed chunk
-CHAT_TOTAL_TIMEOUT = 25     # hard cap for one streamed response
-
-# One connection pool for the whole process. A new ClientSession per reply would pay
-# for a fresh TLS handshake every time, which is pure added latency.
-_chat_session: aiohttp.ClientSession | None = None
-
-
-def get_chat_session() -> aiohttp.ClientSession:
-    global _chat_session
-    if _chat_session is None or _chat_session.closed:
-        _chat_session = aiohttp.ClientSession(read_bufsize=1024 * 1024)
-    return _chat_session
-
-
-@contextlib.asynccontextmanager
-async def shared_chat_session():
-    """Yield the shared session without closing it at the end of the request."""
-    yield get_chat_session()
-
-
 class ChatError(RuntimeError):
     def __init__(self, status: int, body: str):
         super().__init__(f"NVIDIA chat failed ({status}): {body[:500]}")
@@ -558,178 +499,23 @@ class ChatError(RuntimeError):
         return self.status == 402
 
 
-class ReasoningStarted(RuntimeError):
-    """Raised when a strategy that was supposed to answer directly starts reasoning."""
-
-
-@dataclass(frozen=True)
-class ChatStrategy:
-    """The single supported Mistral Large 4 response configuration."""
-
-    label: str
-    effort: str | None = None
-    allow_reasoning: bool = False
-
-
-def _streamed_completion(last_chunk: dict, content: str, reasoning: str, finish_reason: str | None) -> dict:
-    message: dict = {"role": "assistant", "content": content}
-    if reasoning:
-        message["reasoning_content"] = reasoning
-    return {
-        "model": last_chunk.get("model"),
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": finish_reason or "stop",
-            }
-        ],
-    }
-
-
-async def chat_generate(
-    payload: dict,
-    *,
-    allow_reasoning: bool = True,
-    total_timeout: float | None = None,
-    label: str = "",
-) -> dict:
-    started = time.monotonic()
-    first_token_at: float | None = None
-    timeout_total = total_timeout or CHAT_TOTAL_TIMEOUT
-
+async def chat_generate(payload: dict) -> dict:
     headers = {
         "Authorization": f"Bearer {NVIDIA_API_KEY}",
         "Content-Type": "application/json",
-        "Accept": "text/event-stream",
+        "Accept": "application/json",
     }
 
-    request = dict(payload)
-    request["stream"] = True
-
-    # A bigger read buffer keeps one unusually large SSE line from raising LineTooLong.
-    async with shared_chat_session() as session:
+    async with aiohttp.ClientSession() as session:
         async with session.post(
             CHAT_URL,
-            json=request,
+            json=payload,
             headers=headers,
-            timeout=aiohttp.ClientTimeout(
-                total=timeout_total,
-                connect=CHAT_CONNECT_TIMEOUT,
-                sock_read=min(CHAT_CHUNK_TIMEOUT, timeout_total),
-            ),
+            timeout=aiohttp.ClientTimeout(total=45),
         ) as response:
             if response.status >= 400:
-                body = await response.text()
-                print(f"CHAT API {response.status}: {body[:500]}")
-                raise ChatError(response.status, body)
-
-            content_type = (response.headers.get("Content-Type") or "").lower()
-
-            # Some deployments ignore "stream" and answer with one JSON object.
-            if "text/event-stream" not in content_type:
-                data = await response.json(content_type=None)
-                if isinstance(data, dict):
-                    if not allow_reasoning:
-                        message = ((data.get("choices") or [{}])[0].get("message") or {})
-                        if message.get("reasoning_content") and not message.get("content"):
-                            raise ReasoningStarted()
-                    print(
-                        f"CHAT OK strategy={label or 'default'} model={CHAT_MODEL} "
-                        f"total={time.monotonic() - started:.1f}s (non-streaming response)"
-                    )
-                    return data
-                raise RuntimeError("NVIDIA chat returned an unexpected response")
-
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            finish_reason: str | None = None
-            last_chunk: dict = {}
-            last_progress_at = started
-
-            async for raw_line in response.content:
-                line = raw_line.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-
-                chunk = line[len("data:"):].strip()
-                if chunk == "[DONE]":
-                    break
-
-                try:
-                    data = json.loads(chunk)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-
-                last_chunk = data
-                choices = data.get("choices") or []
-                if not choices:
-                    continue
-
-                choice = choices[0] or {}
-                # Streamed responses use "delta"; tolerate servers that send "message".
-                delta = choice.get("delta") or choice.get("message") or {}
-                if not isinstance(delta, dict):
-                    delta = {}
-
-                if isinstance(delta.get("content"), str) and delta["content"]:
-                    content_parts.append(delta["content"])
-                    if first_token_at is None:
-                        first_token_at = time.monotonic()
-                        print(
-                            f"CHAT FIRST content strategy={label or 'default'} "
-                            f"at {first_token_at - started:.1f}s"
-                        )
-                if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"]:
-                    # This strategy was meant to answer immediately. The moment the
-                    # model starts thinking, drop the request and try the next one
-                    # instead of waiting a minute for a reply that may never come.
-                    if not allow_reasoning:
-                        response.close()
-                        print(
-                            f"CHAT ABORT strategy={label or '?'} reasoning started "
-                            f"after {time.monotonic() - started:.1f}s, trying next"
-                        )
-                        raise ReasoningStarted()
-                    reasoning_parts.append(delta["reasoning_content"])
-                    if first_token_at is None:
-                        first_token_at = time.monotonic()
-                        print(
-                            f"CHAT FIRST reasoning strategy={label or 'default'} "
-                            f"at {first_token_at - started:.1f}s"
-                        )
-                if choice.get("finish_reason"):
-                    finish_reason = choice["finish_reason"]
-
-                now = time.monotonic()
-                if now - last_progress_at >= 5:
-                    print(
-                        f"CHAT PROGRESS strategy={label or 'default'} "
-                        f"elapsed={now - started:.1f}s "
-                        f"content_chars={sum(len(p) for p in content_parts)} "
-                        f"reasoning_chars={sum(len(p) for p in reasoning_parts)}"
-                    )
-                    last_progress_at = now
-
-            total = time.monotonic() - started
-            ttft = (first_token_at - started) if first_token_at else total
-            print(
-                f"CHAT OK strategy={label or 'default'} model={CHAT_MODEL} "
-                f"ttft={ttft:.1f}s total={total:.1f}s "
-                f"chars={len(''.join(content_parts))} reasoning_chars={len(''.join(reasoning_parts))} "
-                f"finish={finish_reason}"
-            )
-
-            return _streamed_completion(
-                last_chunk,
-                "".join(content_parts),
-                "".join(reasoning_parts),
-                finish_reason,
-            )
+                raise ChatError(response.status, await response.text())
+            return await response.json(content_type=None)
 
 
 # ─── MEDIA HANDLING ──────────────────────────────────────
@@ -740,7 +526,7 @@ class MediaItem:
     mime: str | None = None
 
 
-# Images go to the chat model as base64 data URLs. Mistral Large 4 takes up to
+# Images go to the chat model as base64 data URLs. NVIDIA's Mistral Large 4 takes up to
 # eight images per request; at most MAX_MEDIA_ITEMS are sent. With Pillow they are shrunk
 # to a JPEG first (GIFs/stickers use first frame). Without Pillow only PNG / JPEG / WebP
 # go through, as they are.
@@ -921,78 +707,18 @@ def with_reply_context(content: str, reply_context: str | None) -> str:
 
 def strip_inline_media(payload: dict) -> bool:
     """Remove image parts from the request. Returns True if anything was removed."""
-    # Walk backwards: with a prefill the last message is the assistant's, not the
-    # user's, so the images are no longer necessarily in the final message.
-    for message in reversed(payload["messages"]):
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
+    last = payload["messages"][-1]
+    content = last.get("content")
+    if not isinstance(content, list):
+        return False
 
-        texts = [p["text"] for p in content if p.get("type") == "text"]
-        kept = [p for p in content if p.get("type") != "image_url"]
-        if len(kept) == len(content):
-            continue
+    texts = [p["text"] for p in content if p.get("type") == "text"]
+    kept = [p for p in content if p.get("type") != "image_url"]
+    if len(kept) == len(content):
+        return False
 
-        message["content"] = (
-            "\n".join(texts) + "\n[media was attached, but you can't view it]"
-        )
-        return True
-    return False
-
-
-def reasoning_strategies() -> list[ChatStrategy]:
-    """Use the endpoint's direct-answer default without sending the optional field."""
-    return [ChatStrategy("direct answer (reasoning_effort omitted)", None, False)]
-
-
-def apply_strategy(payload: dict, strategy: ChatStrategy) -> dict:
-    """Build a request without optional reasoning fields that this endpoint rejects."""
-    request = dict(payload)
-    if strategy.effort is not None:
-        request["reasoning_effort"] = strategy.effort
-    return request
-
-
-async def chat_try_strategy(payload: dict, strategy: ChatStrategy) -> dict:
-    """Run one strategy, with the two cheap fallbacks: drop images the model refuses,
-    and retry a transient server error once."""
-    request = apply_strategy(payload, strategy)
-    timeout = CHAT_TOTAL_TIMEOUT
-
-    try:
-        return await chat_generate(
-            request,
-            allow_reasoning=strategy.allow_reasoning,
-            total_timeout=timeout,
-            label=strategy.label,
-        )
-    except ChatError as e:
-        if e.out_of_credits:
-            raise
-
-        # The model may not accept the images (or they were too big).
-        if e.status in (400, 413, 422) and strip_inline_media(request):
-            print(f"Chat API {e.status} with images, retrying without them.")
-            return await chat_generate(
-                request,
-                allow_reasoning=strategy.allow_reasoning,
-                total_timeout=timeout,
-                label=strategy.label,
-            )
-
-        # Temporary server errors: one short retry.
-        if e.status in (408, 500, 502, 503, 504):
-            wait = 1.0
-            print(f"Chat API {e.status}, retrying in {wait:.0f}s...")
-            await asyncio.sleep(wait)
-            return await chat_generate(
-                request,
-                allow_reasoning=strategy.allow_reasoning,
-                total_timeout=timeout,
-                label=strategy.label,
-            )
-
-        raise
+    last["content"] = "\n".join(texts) + "\n[media was attached, but you can't view it]"
+    return True
 
 
 # ─── CHAT (text + media) ─────────────────────────────────
@@ -1038,31 +764,50 @@ async def chat_reply(
         "temperature": 0.85,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
+    if CHAT_REASONING_EFFORT:
+        payload["reasoning_effort"] = CHAT_REASONING_EFFORT
+
     data = None
     last_error: Exception | None = None
 
-    strategies = reasoning_strategies()
-    # Use the single documented no-reasoning request for every chat message.
-    for strategy in strategies:
+    for attempt in range(4):
         try:
-            data = await chat_try_strategy(payload, strategy)
-        except ReasoningStarted:
-            continue
+            data = await chat_generate(payload)
+            break
         except ChatError as e:
             last_error = e
+
+            # No API credits left: retrying can't help.
             if e.out_of_credits:
                 raise
-            # Keep the existing media compatibility retry for request validation errors.
-            if e.status in (400, 404, 405, 422):
-                print(f"CHAT strategy {strategy.label} rejected ({e.status}), trying next")
+
+            # The model may not accept reasoning_effort, send the request without it.
+            if e.status in (400, 422) and "reasoning_effort" in payload:
+                print(f"Chat API {e.status} with reasoning_effort, retrying without it.")
+                payload.pop("reasoning_effort")
                 continue
+
+            # The model may not accept the images (or they were too big).
+            if e.status in (400, 413, 422) and strip_inline_media(payload):
+                print(f"Chat API {e.status} with images, retrying without them.")
+                continue
+
+            # Temporary errors: wait a moment and try again.
+            if e.status in (429, 500, 502, 503, 504) and attempt < 3:
+                # A 429 wants a real pause; a short retry just digs the limit deeper.
+                wait = 10.0 * (attempt + 1) if e.status == 429 else 1.5 * (attempt + 1)
+                print(f"Chat API {e.status}, retrying in {wait:.0f}s...")
+                await asyncio.sleep(wait)
+                continue
+
             raise
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             last_error = e
+            if attempt < 3:
+                print(f"Chat API request failed ({type(e).__name__}), retrying...")
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
             raise
-        else:
-            print(f"CHAT strategy accepted: {strategy.label}")
-            break
 
     if data is None:
         raise last_error or RuntimeError("Chat API returned no data")
@@ -1071,15 +816,6 @@ async def chat_reply(
         print(json.dumps(data, indent=2)[:3000])
 
     reply = sanitize_model_response(extract_reply_text(data))
-
-    if not reply:
-        # finish_reason="length" means the token budget ran out during reasoning.
-        print(
-            "CHAT EMPTY REPLY: finish_reason=",
-            extract_finish_reason(data),
-            "reasoning_chars=",
-            len(((data.get("choices") or [{}])[0].get("message") or {}).get("reasoning_content") or ""),
-        )
 
     if reply:
         remember(user_id, f"{content}{media_note(media)}".strip(), reply)
@@ -1851,7 +1587,7 @@ async def on_message(message: discord.Message):
     if user_id != AXEL_ID and is_music_request(content):
         extra_instruction = MUSIC_REFUSAL_NOTE
 
-    # 💬 CHAT (NVIDIA chat model: text, images, GIFs and stickers)
+    # 💬 CHAT (NVIDIA Mistral Large 4: text, images, GIFs and stickers)
     try:
         async with message.channel.typing():
             reply = await chat_reply(
@@ -2522,7 +2258,7 @@ def check_can_speak(guild: discord.Guild, voice_client: discord.VoiceClient) -> 
         raise PermissionError("i'm missing the Speak permission")
     # Bots can only talk by voice activity, so channels that disable it silence them.
     if not permissions.use_voice_activation:
-        raise PermissionError("i'm missing the Use Voice Activation permission")
+        raise PermissionError("i'm missing the Use Voice Activity permission")
 
     voice_state = me.voice
     if voice_state is not None and voice_state.mute:
