@@ -570,6 +570,7 @@ class ChatStrategy:
     effort: str | None = None
     allow_reasoning: bool = False
 
+
 def _streamed_completion(last_chunk: dict, content: str, reasoning: str, finish_reason: str | None) -> dict:
     message: dict = {"role": "assistant", "content": content}
     if reasoning:
@@ -942,6 +943,7 @@ def strip_inline_media(payload: dict) -> bool:
 def reasoning_strategies() -> list[ChatStrategy]:
     """Use Mistral Large 4's documented direct-answer mode with no probe/fallback."""
     return [ChatStrategy("reasoning_effort=none", "none", None, False)]
+    return [ChatStrategy("reasoning_effort=none", "none", False)]
 
 
 def apply_strategy(payload: dict, strategy: ChatStrategy) -> dict:
