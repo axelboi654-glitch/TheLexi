@@ -942,7 +942,6 @@ def strip_inline_media(payload: dict) -> bool:
 
 def reasoning_strategies() -> list[ChatStrategy]:
     """Use Mistral Large 4's documented direct-answer mode with no probe/fallback."""
-    return [ChatStrategy("reasoning_effort=none", "none", None, False)]
     return [ChatStrategy("reasoning_effort=none", "none", False)]
 
 
