@@ -101,7 +101,7 @@ STAY_VC_IDS = [
 ]
 
 # Replies are limited to one short Discord line.
-MAX_OUTPUT_TOKENS = 128
+MAX_OUTPUT_TOKENS = 192
 CHAT_REASONING_EFFORT = "low"
 
 MAX_MEMORY = 50
