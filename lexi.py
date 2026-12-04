@@ -90,7 +90,7 @@ BENTIE_ID = 1172198644234072297
 CWXT_ID = 996502136387018843
 
 # Keep chat pinned to the requested Mistral Large 4 model.
-CHAT_MODEL = "mistralai/mistral-large-4-1t-a52b"
+CHAT_MODEL = "thinkingmachines/inkling-2-small"
 CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 # Voice channels the bot should stay in. Discord allows one voice connection per
